@@ -17,15 +17,16 @@ from auditor.config import Settings
 from auditor.tools import TOOL_SCHEMAS, RepoTools
 from auditor.tracing import current_trace_id, trace_agent_invocation
 
-SYSTEM_PROMPT = """You are an application security auditor reviewing a small codebase.
-Use the provided tools (list_files, read_files, read_file, search_code, dependency_audit) to inspect the repository thoroughly.
+SYSTEM_PROMPT = """You are an application security auditor reviewing a codebase.
+Use the provided tools (list_files, read_files, read_file, search_code, dependency_audit, record_finding) to inspect the repository thoroughly.
 Do not guess file contents or line numbers—verify every finding directly with the tools.
 
 Efficiency & tool-use rules:
 - All tool paths are already rooted inside the target repository. Call list_files with subdir="." (never prefix paths with the repository folder name).
 - Minimize LLM turns while staying under model token limits: after list_files, prioritize executable code and config files (skip LICENSE/README/docs unless needed), batch reads with read_files (if budget_reached is true, read remaining_paths in the next turn), and call dependency_audit if a requirements.txt exists.
+- IMPORTANT: After each read_files batch, immediately call record_finding for any vulnerabilities found in those files BEFORE moving to the next batch. Older file dumps are compacted to stay within token limits, so NEVER re-read a file you already inspected.
 - Do NOT call read_file on requirements.txt when you are already calling dependency_audit on it.
-- Only call the declared tools (list_files, read_files, read_file, search_code, dependency_audit). Never invent a tool name like "JSON"; output the final JSON report as normal assistant message text.
+- Only call the declared tools (list_files, read_files, read_file, search_code, dependency_audit, record_finding). Never invent a tool name like "JSON"; output the final JSON report as normal assistant message text.
 
 Audit checklist (report every verified issue):
 - Injection (SQL injection, OS command injection)
@@ -133,19 +134,31 @@ class SecurityAuditorAgent:
         """Ask a follow-up question in the same Sentry Conversation."""
         return self._run_turn(user_prompt=question, turn_label="followup")
 
-    def _compact_old_tool_outputs(self, keep_recent_tool_msgs: int = 2) -> int:
-        """Trim older bulky tool outputs in conversation history to stay under TPM limits."""
-        tool_indices = [i for i, m in enumerate(self.messages) if m.get("role") == "tool"]
-        if len(tool_indices) <= keep_recent_tool_msgs:
+    def _compact_old_tool_outputs(self, keep_recent_tool_msgs: int = 1) -> int:
+        """Trim older bulky file-read outputs in conversation history to stay under TPM limits.
+
+        Never compacts record_finding or list_files outputs so recorded findings and file maps persist.
+        """
+        file_tool_indices = [
+            i
+            for i, m in enumerate(self.messages)
+            if m.get("role") == "tool" and m.get("name") in {"read_files", "read_file", "search_code"}
+        ]
+        if len(file_tool_indices) <= keep_recent_tool_msgs:
             return 0
+        targets = (
+            file_tool_indices
+            if keep_recent_tool_msgs == 0
+            else file_tool_indices[:-keep_recent_tool_msgs]
+        )
         compacted = 0
-        for idx in tool_indices[:-keep_recent_tool_msgs]:
+        for idx in targets:
             content = str(self.messages[idx].get("content", ""))
             if len(content) > 600:
                 tool_name = self.messages[idx].get("name", "tool")
                 self.messages[idx]["content"] = (
-                    f"[Compacted earlier {tool_name} output ({len(content)} chars) "
-                    "to stay within token budget. Re-read specific lines with read_file if needed.]"
+                    f"[Compacted earlier {tool_name} output ({len(content)} chars) to stay within token budget. "
+                    "Your recorded findings are already saved—do NOT re-read these files.]"
                 )
                 compacted += 1
         return compacted
@@ -177,7 +190,7 @@ class SecurityAuditorAgent:
             compacted_count = 0
             for step in range(1, self.settings.agent_max_steps + 1):
                 result.steps = step
-                compacted_count += self._compact_old_tool_outputs(keep_recent_tool_msgs=2)
+                compacted_count += self._compact_old_tool_outputs(keep_recent_tool_msgs=1)
                 self._emit(f"[Step {step}/{self.settings.agent_max_steps}] Calling {self.settings.llm_model}...")
                 step_started = time.perf_counter()
                 try:
@@ -301,6 +314,18 @@ class SecurityAuditorAgent:
                     )
             else:
                 result.summary = f"Reached max steps ({self.settings.agent_max_steps}) without final answer."
+
+            # Merge any incrementally recorded findings so nothing is ever lost.
+            if self.tools.recorded_findings:
+                seen = {
+                    (str(f.get("file", "")), int(f.get("line", 0) or 0), str(f.get("category", "")))
+                    for f in result.findings
+                }
+                for rf in self.tools.recorded_findings:
+                    key = (str(rf.get("file", "")), int(rf.get("line", 0) or 0), str(rf.get("category", "")))
+                    if key not in seen:
+                        result.findings.append(rf)
+                        seen.add(key)
 
             agent_span.set_attribute("auditor.steps", result.steps)
             agent_span.set_attribute("auditor.tool_calls", result.tool_calls)

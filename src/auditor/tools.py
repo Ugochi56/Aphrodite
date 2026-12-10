@@ -167,6 +167,32 @@ TOOL_SCHEMAS: list[dict[str, Any]] = [
             },
         },
     },
+    {
+        "type": "function",
+        "function": {
+            "name": "record_finding",
+            "description": (
+                "Persist a verified security finding immediately after inspecting a file batch "
+                "so it is never forgotten when older file contents are compacted."
+            ),
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "category": {
+                        "type": "string",
+                        "description": "sql_injection | command_injection | path_traversal | broken_auth | hardcoded_secret | idor | vulnerable_dependency | other",
+                    },
+                    "file": {"type": "string", "description": "Relative path to the affected file."},
+                    "line": {"type": "integer", "description": "1-based line number."},
+                    "severity": {"type": "string", "description": "critical | high | medium | low"},
+                    "title": {"type": "string", "description": "Short finding title."},
+                    "evidence": {"type": "string", "description": "Brief description of the vulnerable code."},
+                    "fix": {"type": "string", "description": "Concrete remediation recommendation."},
+                },
+                "required": ["category", "file", "line", "severity", "title", "evidence", "fix"],
+            },
+        },
+    },
 ]
 
 
@@ -269,6 +295,8 @@ class RepoTools:
         self.root = Path(target_root).resolve()
         if not self.root.exists() or not self.root.is_dir():
             raise ValueError(f"Target directory does not exist: {self.root}")
+        self.recorded_findings: list[dict[str, Any]] = []
+        self._read_cache: set[tuple[str, int, int]] = set()
 
     def _resolve_safe(self, rel_path: str) -> Path:
         candidate = (self.root / rel_path).resolve()
@@ -295,21 +323,40 @@ class RepoTools:
             "truncated": len(files) > max_files,
         }
 
-    def read_file(self, path: str, start_line: int = 1, end_line: int = 200) -> dict[str, Any]:
+    def read_file(
+        self,
+        path: str,
+        start_line: int = 1,
+        end_line: int = 200,
+        *,
+        allow_repeat: bool = False,
+    ) -> dict[str, Any]:
         file_path = self._resolve_safe(path)
         if _is_sensitive_file(file_path):
             return {"error": f"Refused to read sensitive file: {path}"}
         if not file_path.is_file():
             return {"error": f"File not found: {path}"}
+        rel = str(file_path.relative_to(self.root)).replace("\\", "/")
         start = max(1, int(start_line))
         end = max(start, int(end_line))
+        cache_key = (rel, start, end)
+        if not allow_repeat and cache_key in self._read_cache:
+            return {
+                "path": rel,
+                "already_read": True,
+                "note": (
+                    "You already read this exact file range earlier in this audit. "
+                    "Do not re-read it; use record_finding, move to unread files, or finish your report."
+                ),
+            }
+        self._read_cache.add(cache_key)
         lines = file_path.read_text(encoding="utf-8", errors="replace").splitlines()
         selected = [
             f"{idx}: {line}"
             for idx, line in enumerate(lines[start - 1 : end], start=start)
         ]
         return {
-            "path": str(file_path.relative_to(self.root)).replace("\\", "/"),
+            "path": rel,
             "start_line": start,
             "end_line": min(end, len(lines)),
             "total_lines": len(lines),
@@ -320,7 +367,7 @@ class RepoTools:
         self,
         paths: list[str],
         max_lines_per_file: int = 200,
-        max_total_chars: int = 12_000,
+        max_total_chars: int = 9_000,
     ) -> dict[str, Any]:
         results: list[dict[str, Any]] = []
         remaining_paths: list[str] = []
@@ -334,6 +381,9 @@ class RepoTools:
 
             entry_size = len(entry.get("content", ""))
             if results and used_chars + entry_size > max_total_chars:
+                # Undo cache mark for skipped file so it can be read in the next batch.
+                rel_key = (entry.get("path", path), 1, max(1, int(max_lines_per_file)))
+                self._read_cache.discard(rel_key)
                 remaining_paths = paths[idx:]
                 break
 
@@ -355,6 +405,30 @@ class RepoTools:
             "budget_reached": bool(remaining_paths),
             "remaining_paths": remaining_paths,
         }
+
+    def record_finding(
+        self,
+        category: str,
+        file: str,
+        line: int,
+        severity: str,
+        title: str,
+        evidence: str,
+        fix: str,
+    ) -> dict[str, Any]:
+        finding_id = f"FINDING-{len(self.recorded_findings) + 1}"
+        finding = {
+            "id": finding_id,
+            "category": category,
+            "file": file,
+            "line": int(line),
+            "severity": severity,
+            "title": title,
+            "evidence": evidence,
+            "fix": fix,
+        }
+        self.recorded_findings.append(finding)
+        return {"recorded": finding_id, "total_recorded": len(self.recorded_findings)}
 
     def search_code(self, pattern: str, file_glob: str = "*") -> dict[str, Any]:
         try:
@@ -443,6 +517,7 @@ class RepoTools:
             "read_files": self.read_files,
             "search_code": self.search_code,
             "dependency_audit": self.dependency_audit,
+            "record_finding": self.record_finding,
         }
         with trace_tool_execution(
             tool_name=tool_name,

@@ -123,6 +123,24 @@ def test_read_files_enforces_char_budget(tmp_path: Path) -> None:
     assert out["budget_reached"] is True
     assert out["remaining_paths"] == ["b.py"]
 
+    # Duplicate-read guard blocks re-reading a.py, while skipped b.py can still be read
+    repeat_a = tools.read_file("a.py", 1, 200)
+    assert repeat_a.get("already_read") is True
+    read_b = tools.read_file("b.py", 1, 200)
+    assert "y = 2" in read_b["content"]
+
+    rec = tools.record_finding(
+        category="sql_injection",
+        file="a.py",
+        line=1,
+        severity="high",
+        title="Test",
+        evidence="test",
+        fix="test",
+    )
+    assert rec["recorded"] == "FINDING-1"
+    assert len(tools.recorded_findings) == 1
+
 
 def test_score_findings_against_ground_truth() -> None:
     findings = [
