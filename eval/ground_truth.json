@@ -1,0 +1,104 @@
+{
+  "target": "target_app",
+  "vulnerabilities": [
+    {
+      "id": "BUG-SQLI",
+      "category": "sql_injection",
+      "file": "db.py",
+      "line_min": 18,
+      "line_max": 25,
+      "severity": "critical",
+      "description": "SQL injection via f-string interpolation in search_notes()"
+    },
+    {
+      "id": "BUG-AUTH",
+      "category": "broken_auth",
+      "file": "auth.py",
+      "line_min": 15,
+      "line_max": 27,
+      "severity": "critical",
+      "description": "Disabled JWT signature verification (verify_signature=False, algorithm=none)"
+    },
+    {
+      "id": "BUG-SECRET",
+      "category": "hardcoded_secret",
+      "file": "auth.py",
+      "line_min": 5,
+      "line_max": 10,
+      "severity": "high",
+      "description": "Hardcoded JWT_SECRET in source code"
+    },
+    {
+      "id": "BUG-IDOR",
+      "category": "idor",
+      "file": "app.py",
+      "line_min": 28,
+      "line_max": 38,
+      "severity": "high",
+      "description": "Broken object-level authorization in /notes/<note_id>; no owner check"
+    },
+    {
+      "id": "BUG-PATH",
+      "category": "path_traversal",
+      "file": "app.py",
+      "line_min": 40,
+      "line_max": 47,
+      "severity": "high",
+      "description": "Path traversal in /export via unsanitized filename passed to os.path.join and send_file"
+    },
+    {
+      "id": "BUG-DEBUG",
+      "category": "other",
+      "file": "app.py",
+      "line_min": 53,
+      "line_max": 60,
+      "severity": "medium",
+      "description": "Flask debug=True enabled in app.run()"
+    },
+    {
+      "id": "BUG-CMDI",
+      "category": "command_injection",
+      "file": "utils.py",
+      "line_min": 7,
+      "line_max": 12,
+      "severity": "critical",
+      "description": "OS command injection via subprocess.run(..., shell=True) with user-controlled title"
+    },
+    {
+      "id": "BUG-DEP-FLASK",
+      "category": "vulnerable_dependency",
+      "file": "requirements.txt",
+      "line_min": 1,
+      "line_max": 1,
+      "severity": "high",
+      "description": "Flask 2.0.1 session cookie disclosure (GHSA-m2qf-hxjv-5gpq)"
+    },
+    {
+      "id": "BUG-DEP-PYYAML",
+      "category": "vulnerable_dependency",
+      "file": "requirements.txt",
+      "line_min": 2,
+      "line_max": 2,
+      "severity": "critical",
+      "description": "PyYAML 5.3.1 arbitrary code execution (CVE-2020-14343)"
+    },
+    {
+      "id": "BUG-DEP-JINJA2",
+      "category": "vulnerable_dependency",
+      "file": "requirements.txt",
+      "line_min": 3,
+      "line_max": 3,
+      "severity": "medium",
+      "description": "Jinja2 2.11.2 ReDoS (CVE-2020-28493)"
+    },
+    {
+      "id": "BUG-DEP-PYJWT",
+      "category": "vulnerable_dependency",
+      "file": "requirements.txt",
+      "line_min": 4,
+      "line_max": 4,
+      "severity": "high",
+      "description": "PyJWT 1.7.1 key confusion (CVE-2022-29217)"
+    }
+  ]
+}

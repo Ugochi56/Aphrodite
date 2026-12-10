@@ -1,0 +1,31 @@
+[project]
+name = "sentry-security-auditor"
+version = "0.1.0"
+description = "AI security auditor agent instrumented with Sentry Agent Tracing"
+readme = "README.md"
+requires-python = ">=3.11"
+dependencies = [
+    "openai>=1.60.0",
+    "python-dotenv>=1.0.1",
+    "rich>=13.9.0",
+    "sentry-sdk>=3.0.0",
+]
+
+[project.optional-dependencies]
+dev = [
+    "pytest>=8.3.0",
+]
+
+[project.scripts]
+auditor = "auditor.cli:main"
+
+[build-system]
+requires = ["hatchling"]
+build-backend = "hatchling.build"
+
+[tool.hatch.build.targets.wheel]
+packages = ["src/auditor"]
+
+[tool.pytest.ini_options]
+pythonpath = ["src"]
+testpaths = ["tests"]
