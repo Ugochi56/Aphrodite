@@ -170,6 +170,98 @@ TOOL_SCHEMAS: list[dict[str, Any]] = [
 ]
 
 
+IGNORED_DIRS = {
+    ".git",
+    ".hg",
+    ".svn",
+    ".venv",
+    "venv",
+    "env",
+    "node_modules",
+    "__pycache__",
+    ".pytest_cache",
+    ".mypy_cache",
+    ".ruff_cache",
+    "dist",
+    "build",
+    ".next",
+    ".nuxt",
+    ".turbo",
+    "coverage",
+    ".idea",
+    ".vscode",
+    "target",
+    "vendor",
+}
+
+IGNORED_EXTENSIONS = {
+    ".png",
+    ".jpg",
+    ".jpeg",
+    ".gif",
+    ".webp",
+    ".ico",
+    ".svg",
+    ".pdf",
+    ".zip",
+    ".tar",
+    ".gz",
+    ".woff",
+    ".woff2",
+    ".ttf",
+    ".eot",
+    ".mp4",
+    ".mp3",
+    ".pyc",
+    ".pyo",
+    ".so",
+    ".dll",
+    ".exe",
+    ".sqlite",
+    ".db",
+    ".lock",
+}
+
+IGNORED_FILENAMES = {
+    "package-lock.json",
+    "yarn.lock",
+    "pnpm-lock.yaml",
+    "poetry.lock",
+    "uv.lock",
+    "Cargo.lock",
+}
+
+SENSITIVE_EXTENSIONS = {".pem", ".key", ".p12", ".pfx", ".jks"}
+
+
+def _is_sensitive_file(path: Path) -> bool:
+    name = path.name.lower()
+    if name == ".env" or (name.startswith(".env.") and name != ".env.example"):
+        return True
+    if path.suffix.lower() in SENSITIVE_EXTENSIONS:
+        return True
+    if name.startswith("id_rsa") or name.startswith("id_ed25519"):
+        return True
+    if name.endswith(".json") and ("secret" in name or "credential" in name):
+        return True
+    return False
+
+
+def _is_ignored_path(rel_path: Path) -> bool:
+    if any(part in IGNORED_DIRS or part.startswith(".") for part in rel_path.parts[:-1]):
+        return True
+    name = rel_path.name
+    if _is_sensitive_file(rel_path):
+        return True
+    if name.startswith(".") and name != ".env.example":
+        return True
+    if name in IGNORED_FILENAMES:
+        return True
+    if rel_path.suffix.lower() in IGNORED_EXTENSIONS:
+        return True
+    return False
+
+
 class RepoTools:
     """Executes read-only security audit tools sandboxed to target_root."""
 
@@ -193,12 +285,20 @@ class RepoTools:
         files = sorted(
             str(p.relative_to(self.root)).replace("\\", "/")
             for p in base.rglob("*")
-            if p.is_file() and "__pycache__" not in p.parts and not p.name.startswith(".")
+            if p.is_file() and not _is_ignored_path(p.relative_to(self.root))
         )
-        return {"root": str(self.root.name), "files": files, "count": len(files)}
+        max_files = 150
+        return {
+            "root": str(self.root.name),
+            "files": files[:max_files],
+            "count": len(files),
+            "truncated": len(files) > max_files,
+        }
 
     def read_file(self, path: str, start_line: int = 1, end_line: int = 200) -> dict[str, Any]:
         file_path = self._resolve_safe(path)
+        if _is_sensitive_file(file_path):
+            return {"error": f"Refused to read sensitive file: {path}"}
         if not file_path.is_file():
             return {"error": f"File not found: {path}"}
         start = max(1, int(start_line))
@@ -216,14 +316,45 @@ class RepoTools:
             "content": "\n".join(selected),
         }
 
-    def read_files(self, paths: list[str], max_lines_per_file: int = 200) -> dict[str, Any]:
+    def read_files(
+        self,
+        paths: list[str],
+        max_lines_per_file: int = 200,
+        max_total_chars: int = 12_000,
+    ) -> dict[str, Any]:
         results: list[dict[str, Any]] = []
-        for path in paths:
+        remaining_paths: list[str] = []
+        used_chars = 0
+
+        for idx, path in enumerate(paths):
             try:
-                results.append(self.read_file(path, start_line=1, end_line=max_lines_per_file))
+                entry = self.read_file(path, start_line=1, end_line=max_lines_per_file)
             except Exception as exc:
-                results.append({"path": path, "error": f"{type(exc).__name__}: {exc}"})
-        return {"files": results, "count": len(results)}
+                entry = {"path": path, "error": f"{type(exc).__name__}: {exc}"}
+
+            entry_size = len(entry.get("content", ""))
+            if results and used_chars + entry_size > max_total_chars:
+                remaining_paths = paths[idx:]
+                break
+
+            if entry_size > max_total_chars and "content" in entry:
+                entry["content"] = (
+                    entry["content"][:max_total_chars]
+                    + "\n... [truncated to stay within token budget; use read_file with start_line/end_line]"
+                )
+                entry["truncated"] = True
+                entry_size = len(entry["content"])
+
+            results.append(entry)
+            used_chars += entry_size
+
+        return {
+            "files": results,
+            "count": len(results),
+            "total_chars": used_chars,
+            "budget_reached": bool(remaining_paths),
+            "remaining_paths": remaining_paths,
+        }
 
     def search_code(self, pattern: str, file_glob: str = "*") -> dict[str, Any]:
         try:
@@ -233,7 +364,7 @@ class RepoTools:
 
         matches: list[dict[str, Any]] = []
         for file_path in sorted(self.root.rglob(file_glob)):
-            if not file_path.is_file() or "__pycache__" in file_path.parts:
+            if not file_path.is_file() or _is_ignored_path(file_path.relative_to(self.root)):
                 continue
             rel = str(file_path.relative_to(self.root)).replace("\\", "/")
             for line_no, line in enumerate(

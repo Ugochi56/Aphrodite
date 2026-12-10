@@ -100,6 +100,30 @@ def test_repo_tools_and_sandboxing() -> None:
         tools.read_file("../pyproject.toml")
 
 
+def test_sensitive_and_noisy_files_are_blocked(tmp_path: Path) -> None:
+    (tmp_path / "main.py").write_text("print('ok')\n", encoding="utf-8")
+    (tmp_path / ".env").write_text("API_KEY=supersecret\n", encoding="utf-8")
+    (tmp_path / "private.pem").write_text("SECRET KEY\n", encoding="utf-8")
+    (tmp_path / "node_modules").mkdir()
+    (tmp_path / "node_modules" / "pkg.js").write_text("module.exports={}\n", encoding="utf-8")
+
+    tools = RepoTools(tmp_path)
+    listed = tools.list_files()
+    assert listed["files"] == ["main.py"]
+    assert "Refused to read sensitive file" in tools.read_file(".env")["error"]
+    assert "Refused to read sensitive file" in tools.read_file("private.pem")["error"]
+
+
+def test_read_files_enforces_char_budget(tmp_path: Path) -> None:
+    (tmp_path / "a.py").write_text("x = 1\n" * 100, encoding="utf-8")
+    (tmp_path / "b.py").write_text("y = 2\n" * 100, encoding="utf-8")
+    tools = RepoTools(tmp_path)
+    out = tools.read_files(["a.py", "b.py"], max_total_chars=1200)
+    assert out["count"] == 1
+    assert out["budget_reached"] is True
+    assert out["remaining_paths"] == ["b.py"]
+
+
 def test_score_findings_against_ground_truth() -> None:
     findings = [
         {"category": "sql_injection", "file": "db.py", "line": 21},

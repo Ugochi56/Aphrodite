@@ -23,7 +23,7 @@ Do not guess file contents or line numbers—verify every finding directly with 
 
 Efficiency & tool-use rules:
 - All tool paths are already rooted inside the target repository. Call list_files with subdir="." (never prefix paths with the repository folder name).
-- Minimize LLM turns: after list_files, batch your reads in a single turn using read_files for all source files, and call dependency_audit in the same turn if a requirements.txt exists.
+- Minimize LLM turns while staying under model token limits: after list_files, prioritize executable code and config files (skip LICENSE/README/docs unless needed), batch reads with read_files (if budget_reached is true, read remaining_paths in the next turn), and call dependency_audit if a requirements.txt exists.
 - Do NOT call read_file on requirements.txt when you are already calling dependency_audit on it.
 - Only call the declared tools (list_files, read_files, read_file, search_code, dependency_audit). Never invent a tool name like "JSON"; output the final JSON report as normal assistant message text.
 
@@ -125,8 +125,27 @@ class SecurityAuditorAgent:
         """Ask a follow-up question in the same Sentry Conversation."""
         return self._run_turn(user_prompt=question, turn_label="followup")
 
+    def _compact_old_tool_outputs(self, keep_recent_tool_msgs: int = 2) -> int:
+        """Trim older bulky tool outputs in conversation history to stay under TPM limits."""
+        tool_indices = [i for i, m in enumerate(self.messages) if m.get("role") == "tool"]
+        if len(tool_indices) <= keep_recent_tool_msgs:
+            return 0
+        compacted = 0
+        for idx in tool_indices[:-keep_recent_tool_msgs]:
+            content = str(self.messages[idx].get("content", ""))
+            if len(content) > 600:
+                tool_name = self.messages[idx].get("name", "tool")
+                self.messages[idx]["content"] = (
+                    f"[Compacted earlier {tool_name} output ({len(content)} chars) "
+                    "to stay within token budget. Re-read specific lines with read_file if needed.]"
+                )
+                compacted += 1
+        return compacted
+
     def _run_turn(self, *, user_prompt: str, turn_label: str) -> AuditRunResult:
         run_id = uuid.uuid4().hex[:10]
+        if turn_label == "followup":
+            self._compact_old_tool_outputs(keep_recent_tool_msgs=0)
         self.messages.append({"role": "user", "content": user_prompt})
         started = time.perf_counter()
 
@@ -147,8 +166,10 @@ class SecurityAuditorAgent:
             result.trace_id = current_trace_id()
 
             tool_validation_retries = 0
+            compacted_count = 0
             for step in range(1, self.settings.agent_max_steps + 1):
                 result.steps = step
+                compacted_count += self._compact_old_tool_outputs(keep_recent_tool_msgs=2)
                 try:
                     response = self.client.chat.completions.create(
                         model=self.settings.llm_model,
@@ -270,6 +291,7 @@ class SecurityAuditorAgent:
             agent_span.set_attribute("auditor.tool_calls", result.tool_calls)
             agent_span.set_attribute("auditor.findings_count", len(result.findings))
             agent_span.set_attribute("auditor.tool_validation_retries", tool_validation_retries)
+            agent_span.set_attribute("auditor.compacted_tool_outputs", compacted_count)
 
         result.latency_s = round(time.perf_counter() - started, 3)
         return result
