@@ -297,6 +297,8 @@ class RepoTools:
             raise ValueError(f"Target directory does not exist: {self.root}")
         self.recorded_findings: list[dict[str, Any]] = []
         self._read_cache: set[tuple[str, int, int]] = set()
+        self._fully_read_files: set[str] = set()
+        self.duplicate_read_hits: int = 0
 
     def _resolve_safe(self, rel_path: str) -> Path:
         candidate = (self.root / rel_path).resolve()
@@ -340,17 +342,20 @@ class RepoTools:
         start = max(1, int(start_line))
         end = max(start, int(end_line))
         cache_key = (rel, start, end)
-        if not allow_repeat and cache_key in self._read_cache:
+        if not allow_repeat and (rel in self._fully_read_files or cache_key in self._read_cache):
+            self.duplicate_read_hits += 1
             return {
                 "path": rel,
                 "already_read": True,
                 "note": (
-                    "You already read this exact file range earlier in this audit. "
-                    "Do not re-read it; use record_finding, move to unread files, or finish your report."
+                    "You already read this file earlier in this audit. "
+                    "Do NOT re-read it; move to unread files or return your final JSON report now."
                 ),
             }
-        self._read_cache.add(cache_key)
         lines = file_path.read_text(encoding="utf-8", errors="replace").splitlines()
+        self._read_cache.add(cache_key)
+        if start == 1 and end >= len(lines):
+            self._fully_read_files.add(rel)
         selected = [
             f"{idx}: {line}"
             for idx, line in enumerate(lines[start - 1 : end], start=start)
@@ -382,8 +387,10 @@ class RepoTools:
             entry_size = len(entry.get("content", ""))
             if results and used_chars + entry_size > max_total_chars:
                 # Undo cache mark for skipped file so it can be read in the next batch.
-                rel_key = (entry.get("path", path), 1, max(1, int(max_lines_per_file)))
+                rel_path = entry.get("path", path)
+                rel_key = (rel_path, 1, max(1, int(max_lines_per_file)))
                 self._read_cache.discard(rel_key)
+                self._fully_read_files.discard(rel_path)
                 remaining_paths = paths[idx:]
                 break
 

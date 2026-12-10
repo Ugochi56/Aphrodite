@@ -123,9 +123,11 @@ def test_read_files_enforces_char_budget(tmp_path: Path) -> None:
     assert out["budget_reached"] is True
     assert out["remaining_paths"] == ["b.py"]
 
-    # Duplicate-read guard blocks re-reading a.py, while skipped b.py can still be read
-    repeat_a = tools.read_file("a.py", 1, 200)
+    # Duplicate-read guard blocks re-reading a.py even with a wider end_line (e.g. 400),
+    # while skipped b.py can still be read
+    repeat_a = tools.read_file("a.py", 1, 400)
     assert repeat_a.get("already_read") is True
+    assert tools.duplicate_read_hits == 1
     read_b = tools.read_file("b.py", 1, 200)
     assert "y = 2" in read_b["content"]
 

@@ -188,6 +188,8 @@ class SecurityAuditorAgent:
 
             tool_validation_retries = 0
             compacted_count = 0
+            loop_breaker_triggered = False
+            finished_normally = False
             for step in range(1, self.settings.agent_max_steps + 1):
                 result.steps = step
                 compacted_count += self._compact_old_tool_outputs(keep_recent_tool_msgs=1)
@@ -278,6 +280,7 @@ class SecurityAuditorAgent:
                     findings = parsed.get("findings", [])
                     if isinstance(findings, list):
                         result.findings = findings
+                    finished_normally = True
                     break
 
                 for tc in tool_calls:
@@ -312,8 +315,51 @@ class SecurityAuditorAgent:
                             "content": tool_output,
                         }
                     )
-            else:
-                result.summary = f"Reached max steps ({self.settings.agent_max_steps}) without final answer."
+
+                if self.tools.duplicate_read_hits >= 2:
+                    loop_breaker_triggered = True
+                    self._emit(
+                        f"  ! Loop-breaker triggered after {self.tools.duplicate_read_hits} duplicate reads — "
+                        "forcing final synthesis..."
+                    )
+                    sentry_sdk.add_breadcrumb(
+                        category="gen_ai.loop_breaker",
+                        message=f"Triggered loop-breaker at step {step} after {self.tools.duplicate_read_hits} duplicate reads",
+                        level="warning",
+                    )
+                    break
+
+            if not finished_normally:
+                # Final synthesis turn without tools so the audit always returns a structured report.
+                self._compact_old_tool_outputs(keep_recent_tool_msgs=1)
+                self._emit("[Synthesis] Generating final JSON report (tools disabled)...")
+                synth_resp = self.client.chat.completions.create(
+                    model=self.settings.llm_model,
+                    messages=self.messages
+                    + [
+                        {
+                            "role": "user",
+                            "content": (
+                                "Stop calling tools. Output your final JSON findings report now "
+                                "based on everything inspected (use an empty findings list if no "
+                                "confirmed vulnerabilities were found)."
+                            ),
+                        }
+                    ],
+                    temperature=self.settings.agent_temperature,
+                )
+                usage = getattr(synth_resp, "usage", None)
+                if usage is not None:
+                    result.input_tokens += getattr(usage, "prompt_tokens", 0) or 0
+                    result.output_tokens += getattr(usage, "completion_tokens", 0) or 0
+                    result.total_tokens += getattr(usage, "total_tokens", 0) or 0
+                result.steps += 1
+                result.raw_response = synth_resp.choices[0].message.content or ""
+                parsed = extract_json_payload(result.raw_response)
+                result.summary = str(parsed.get("summary", ""))
+                findings = parsed.get("findings", [])
+                if isinstance(findings, list):
+                    result.findings = findings
 
             # Merge any incrementally recorded findings so nothing is ever lost.
             if self.tools.recorded_findings:
@@ -332,6 +378,8 @@ class SecurityAuditorAgent:
             agent_span.set_attribute("auditor.findings_count", len(result.findings))
             agent_span.set_attribute("auditor.tool_validation_retries", tool_validation_retries)
             agent_span.set_attribute("auditor.compacted_tool_outputs", compacted_count)
+            agent_span.set_attribute("auditor.duplicate_read_hits", self.tools.duplicate_read_hits)
+            agent_span.set_attribute("auditor.loop_breaker_triggered", loop_breaker_triggered)
 
         result.latency_s = round(time.perf_counter() - started, 3)
         return result
