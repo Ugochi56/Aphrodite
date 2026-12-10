@@ -8,10 +8,10 @@ import time
 import uuid
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Any
+from typing import Any, Callable
 
-from openai import BadRequestError, OpenAI
 import sentry_sdk
+from openai import BadRequestError, OpenAI
 
 from auditor.config import Settings
 from auditor.tools import TOOL_SCHEMAS, RepoTools
@@ -102,16 +102,24 @@ class SecurityAuditorAgent:
         *,
         client: OpenAI | None = None,
         conversation_id: str | None = None,
+        on_progress: Callable[[str], None] | None = None,
     ) -> None:
         self.settings = settings
         self.target_dir = Path(target_dir).resolve()
         self.tools = RepoTools(self.target_dir)
         self.conversation_id = conversation_id or f"conv_{uuid.uuid4().hex[:12]}"
+        self.on_progress = on_progress
         self.client = client or OpenAI(
             base_url=settings.llm_base_url,
             api_key=settings.llm_api_key,
+            timeout=45.0,
+            max_retries=2,
         )
         self.messages: list[dict[str, Any]] = [{"role": "system", "content": SYSTEM_PROMPT}]
+
+    def _emit(self, message: str) -> None:
+        if self.on_progress is not None:
+            self.on_progress(message)
 
     def run_audit(self, prompt: str | None = None) -> AuditRunResult:
         """Run a full security audit on target_dir."""
@@ -170,6 +178,8 @@ class SecurityAuditorAgent:
             for step in range(1, self.settings.agent_max_steps + 1):
                 result.steps = step
                 compacted_count += self._compact_old_tool_outputs(keep_recent_tool_msgs=2)
+                self._emit(f"[Step {step}/{self.settings.agent_max_steps}] Calling {self.settings.llm_model}...")
+                step_started = time.perf_counter()
                 try:
                     response = self.client.chat.completions.create(
                         model=self.settings.llm_model,
@@ -245,6 +255,10 @@ class SecurityAuditorAgent:
                 self.messages.append(assistant_msg)
 
                 if not tool_calls:
+                    self._emit(
+                        f"[Step {step}] Final response received ({time.perf_counter() - step_started:.1f}s, "
+                        f"total tokens={result.total_tokens})"
+                    )
                     result.raw_response = message.content or ""
                     parsed = extract_json_payload(result.raw_response)
                     result.summary = str(parsed.get("summary", ""))
@@ -263,6 +277,7 @@ class SecurityAuditorAgent:
                     except json.JSONDecodeError:
                         parsed_args = {"__invalid_json__": raw_args}
 
+                    self._emit(f"  -> Tool: {tc.function.name}({json.dumps(parsed_args)[:90]})")
                     tool_output = self.tools.execute(
                         tool_name=tc.function.name,
                         arguments=parsed_args,

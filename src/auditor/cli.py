@@ -65,7 +65,11 @@ def cmd_audit(args: argparse.Namespace) -> int:
     if not sentry_enabled:
         console.print("[yellow]Warning:[/yellow] SENTRY_DSN is not set; running without Sentry upload.")
 
-    agent = SecurityAuditorAgent(settings, args.target)
+    agent = SecurityAuditorAgent(
+        settings,
+        args.target,
+        on_progress=lambda msg: console.print(f"[dim]{msg}[/dim]"),
+    )
     try:
         result = agent.run_audit()
         score = None
