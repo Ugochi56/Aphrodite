@@ -37,7 +37,8 @@ Across two targets — a deliberately vulnerable 5-file Flask benchmark (`target
 |---|---|---:|---:|---:|---|
 | **Fix 1 (Unbounded batch)** | `PYTHON-4` | — | 10,106 req | Crash | HTTP 413 Request Too Large (>8,000 TPM) |
 | **Fix 2 (Compaction amnesia)** | `308336ff3395...` | 15 | 57,467 | 345.2s *(5.75m)* | Infinite re-read loop, **0 findings** |
-| **Fix 4 (Loop-breaker + guard)** | `92294cf4938c...` | **11** | **29,449 (−48.8%)** | **77.3s (−77.6%, 4.5× faster)** | Loop-breaker fired on duplicate read #2 → **5 real findings** |
+| **Fix 3 (`record_finding` + range cache)** | `508637720987...` | 15 | 38,479 *(−33.0%)* | 191.7s *(−44.5%)* | Model bypassed `(path, start, end)` cache by changing `end_line=200→400`, **0 findings** |
+| **Fix 4 (Full-file guard + loop-breaker)** | `92294cf4938c...` | **11** | **29,449 (−48.8%)** | **77.3s (−77.6%, 4.5× faster)** | Loop-breaker fired on duplicate read #2 → **5 real findings** |
 
 Full failure log: [experiments/FAILURE_LOG.md](experiments/FAILURE_LOG.md)
 
