@@ -150,11 +150,21 @@ class SecurityAuditorAgent:
         """Ask a follow-up question in the same Sentry Conversation."""
         return self._run_turn(user_prompt=question, turn_label="followup", mode="followup")
 
-    def _compact_old_tool_outputs(self, keep_recent_tool_msgs: int = 1) -> int:
-        """Trim older bulky file-read outputs in conversation history to stay under TPM limits.
+    def _compact_old_tool_outputs(
+        self,
+        keep_recent_tool_msgs: int = 1,
+        *,
+        min_total_chars: int = 18_000,
+    ) -> int:
+        """Trim older bulky file-read outputs only when conversation size approaches TPM limits.
 
         Never compacts record_finding or list_files outputs so recorded findings and file maps persist.
         """
+        if min_total_chars > 0:
+            total_chars = sum(len(str(m.get("content", ""))) for m in self.messages)
+            if total_chars < min_total_chars:
+                return 0
+
         file_tool_indices = [
             i
             for i, m in enumerate(self.messages)
@@ -182,7 +192,7 @@ class SecurityAuditorAgent:
     def _run_turn(self, *, user_prompt: str, turn_label: str, mode: str = "full") -> AuditRunResult:
         run_id = uuid.uuid4().hex[:10]
         if turn_label == "followup":
-            self._compact_old_tool_outputs(keep_recent_tool_msgs=0)
+            self._compact_old_tool_outputs(keep_recent_tool_msgs=0, min_total_chars=0)
         self.messages.append({"role": "user", "content": user_prompt})
         started = time.perf_counter()
 
@@ -263,7 +273,10 @@ class SecurityAuditorAgent:
                     if getattr(exc, "status_code", None) != 413 or payload_413_retries >= 2:
                         raise
                     payload_413_retries += 1
-                    newly_compacted = self._compact_old_tool_outputs(keep_recent_tool_msgs=0)
+                    newly_compacted = self._compact_old_tool_outputs(
+                        keep_recent_tool_msgs=0,
+                        min_total_chars=0,
+                    )
                     compacted_count += newly_compacted
                     self._emit(
                         f"  ! HTTP 413 payload too large — compacted {newly_compacted} tool output(s) and retrying..."
@@ -368,21 +381,48 @@ class SecurityAuditorAgent:
                 # Final synthesis turn without tools so the audit always returns a structured report.
                 self._compact_old_tool_outputs(keep_recent_tool_msgs=1)
                 self._emit("[Synthesis] Generating final JSON report (tools disabled)...")
-                synth_resp = self.client.chat.completions.create(
-                    model=self.settings.llm_model,
-                    messages=self.messages
-                    + [
+                synth_prompt = {
+                    "role": "user",
+                    "content": (
+                        "Stop calling tools. Output your final JSON findings report now as plain text "
+                        "based on everything inspected (use an empty findings list if no "
+                        "confirmed vulnerabilities were found)."
+                    ),
+                }
+                try:
+                    synth_resp = self.client.chat.completions.create(
+                        model=self.settings.llm_model,
+                        messages=self.messages + [synth_prompt],
+                        temperature=self.settings.agent_temperature,
+                    )
+                except BadRequestError as exc:
+                    if "tool choice is none" not in str(exc).lower():
+                        raise
+                    # Smaller models sometimes still emit a tool-call token when prior tool_calls
+                    # are in history; flatten tool messages into plain text and retry cleanly.
+                    sentry_sdk.add_breadcrumb(
+                        category="gen_ai.synthesis_recovery",
+                        message="Flattened tool history after 'Tool choice is none' BadRequestError",
+                        level="warning",
+                    )
+                    flattened: list[dict[str, Any]] = [
+                        {"role": "system", "content": SYSTEM_PROMPT},
                         {
                             "role": "user",
-                            "content": (
-                                "Stop calling tools. Output your final JSON findings report now "
-                                "based on everything inspected (use an empty findings list if no "
-                                "confirmed vulnerabilities were found)."
-                            ),
-                        }
-                    ],
-                    temperature=self.settings.agent_temperature,
-                )
+                            "content": "\n\n".join(
+                                f"[{m.get('role')}:{m.get('name', '')}] {m.get('content', '')}"
+                                for m in self.messages[1:]
+                                if m.get("content")
+                            )
+                            + "\n\n"
+                            + synth_prompt["content"],
+                        },
+                    ]
+                    synth_resp = self.client.chat.completions.create(
+                        model=self.settings.llm_model,
+                        messages=flattened,
+                        temperature=self.settings.agent_temperature,
+                    )
                 usage = getattr(synth_resp, "usage", None)
                 if usage is not None:
                     result.input_tokens += getattr(usage, "prompt_tokens", 0) or 0
