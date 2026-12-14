@@ -246,6 +246,11 @@ IGNORED_EXTENSIONS = {
     ".sqlite",
     ".db",
     ".lock",
+    ".csv",
+    ".tsv",
+    ".parquet",
+    ".log",
+    ".jsonl",
 }
 
 IGNORED_FILENAMES = {
@@ -286,6 +291,53 @@ def _is_ignored_path(rel_path: Path) -> bool:
     if rel_path.suffix.lower() in IGNORED_EXTENSIONS:
         return True
     return False
+
+
+def get_git_changed_files(target_root: str | Path) -> list[str]:
+    """Return non-ignored relative paths changed in git (working tree, else HEAD~1..HEAD)."""
+    root = Path(target_root).resolve()
+
+    def _run_git(args: list[str]) -> list[str]:
+        try:
+            proc = subprocess.run(
+                ["git", "-C", str(root), *args],
+                capture_output=True,
+                text=True,
+                timeout=10,
+                check=False,
+            )
+            if proc.returncode != 0:
+                return []
+            return [line.strip() for line in proc.stdout.splitlines() if line.strip()]
+        except (FileNotFoundError, subprocess.TimeoutExpired):
+            return []
+
+    # 1. Prefer uncommitted/staged changes
+    raw_status = _run_git(["status", "--porcelain"])
+    candidates: list[str] = []
+    for line in raw_status:
+        # porcelain format: XY <path> (or XY old -> new)
+        path_part = line[3:].strip() if len(line) > 3 else ""
+        if " -> " in path_part:
+            path_part = path_part.split(" -> ", 1)[1].strip()
+        if path_part:
+            candidates.append(path_part.strip('"'))
+
+    # 2. If working tree is clean, fall back to latest commit diff
+    if not candidates:
+        candidates = _run_git(["diff", "--name-only", "HEAD~1", "HEAD"])
+
+    filtered: list[str] = []
+    for rel_str in sorted(set(candidates)):
+        norm = rel_str.replace("\\", "/")
+        full = (root / norm).resolve()
+        try:
+            rel_path = full.relative_to(root)
+        except ValueError:
+            continue
+        if full.is_file() and not _is_ignored_path(rel_path):
+            filtered.append(str(rel_path).replace("\\", "/"))
+    return filtered
 
 
 class RepoTools:

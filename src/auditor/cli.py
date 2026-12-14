@@ -10,10 +10,10 @@ from pathlib import Path
 from rich.console import Console
 from rich.table import Table
 
-from auditor.agent import SecurityAuditorAgent
+from auditor.agent import AuditRunResult, SecurityAuditorAgent
 from auditor.config import Settings
 from auditor.eval import log_experiment_run, score_findings
-from auditor.tools import RepoTools
+from auditor.tools import RepoTools, get_git_changed_files
 from auditor.tracing import current_trace_id, flush_sentry, init_sentry, trace_agent_invocation
 
 console = Console()
@@ -55,11 +55,65 @@ def _print_result(result, score=None) -> None:
             console.print(f"[red]Missed seeded bugs:[/red] {', '.join(score.missed_ids)}")
 
 
+def export_markdown_report(result: AuditRunResult, output_path: str | Path) -> Path:
+    """Write a PR-ready Markdown security audit report."""
+    out = Path(output_path)
+    out.parent.mkdir(parents=True, exist_ok=True)
+    lines = [
+        f"# Security Audit Report — `{Path(result.target_dir).name}`",
+        "",
+        f"- **Model:** `{result.model}`",
+        f"- **Sentry Trace ID:** `{result.trace_id or 'not configured'}`",
+        f"- **Conversation ID:** `{result.conversation_id}`",
+        f"- **Metrics:** {result.steps} steps | {result.tool_calls} tool calls | "
+        f"{result.total_tokens} tokens ({result.input_tokens} in / {result.output_tokens} out) | "
+        f"{result.latency_s}s",
+        "",
+        "## Summary",
+        "",
+        result.summary or "No summary provided.",
+        "",
+        f"## Findings ({len(result.findings)})",
+        "",
+    ]
+    if not result.findings:
+        lines.append("No confirmed security vulnerabilities found.")
+    else:
+        lines.append("| Severity | Category | Location | Title |")
+        lines.append("|---|---|---|---|")
+        for f in result.findings:
+            lines.append(
+                f"| **{str(f.get('severity', '')).upper()}** | `{f.get('category', '')}` | "
+                f"`{f.get('file', '?')}:{f.get('line', '?')}` | {f.get('title', '')} |"
+            )
+        lines.append("")
+        for idx, f in enumerate(result.findings, start=1):
+            lines.extend(
+                [
+                    f"### {idx}. {f.get('title', 'Finding')} (`{f.get('file', '?')}:{f.get('line', '?')}`)",
+                    f"- **Severity:** {str(f.get('severity', '')).upper()} | **Category:** `{f.get('category', '')}`",
+                    f"- **Evidence:** {f.get('evidence', 'N/A')}",
+                    f"- **Fix:** {f.get('fix', 'N/A')}",
+                    "",
+                ]
+            )
+    out.write_text("\n".join(lines).rstrip() + "\n", encoding="utf-8")
+    return out
+
+
 def cmd_audit(args: argparse.Namespace) -> int:
     settings = Settings.from_env()
     if not settings.llm_api_key:
         console.print("[red]Error:[/red] LLM_API_KEY is not set. Copy .env.example to .env and fill it in.")
         return 1
+
+    focus_files: list[str] | None = None
+    if args.diff:
+        focus_files = get_git_changed_files(args.target)
+        if not focus_files:
+            console.print("[yellow]No git-changed code files found to audit in --diff mode.[/yellow]")
+            return 0
+        console.print(f"[cyan]--diff mode:[/cyan] auditing {len(focus_files)} changed file(s): {', '.join(focus_files)}")
 
     sentry_enabled = init_sentry(settings)
     if not sentry_enabled:
@@ -71,7 +125,7 @@ def cmd_audit(args: argparse.Namespace) -> int:
         on_progress=lambda msg: console.print(f"[dim]{msg}[/dim]"),
     )
     try:
-        result = agent.run_audit()
+        result = agent.run_audit(focus_files=focus_files)
         score = None
         if args.ground_truth and Path(args.ground_truth).is_file():
             score = score_findings(result.findings, args.ground_truth)
@@ -79,6 +133,10 @@ def cmd_audit(args: argparse.Namespace) -> int:
         saved_path = log_experiment_run(result, score=score, label=args.label)
         _print_result(result, score=score)
         console.print(f"[dim]Saved run to {saved_path}[/dim]")
+
+        if args.export_md:
+            md_path = export_markdown_report(result, args.export_md)
+            console.print(f"[green]Exported Markdown report to {md_path}[/green]")
 
         if args.interactive:
             console.print("\n[bold]Interactive follow-up mode[/bold] (same Sentry Conversation). Type 'exit' to quit.")
@@ -126,6 +184,47 @@ def cmd_score(args: argparse.Namespace) -> int:
     return 0
 
 
+def cmd_compare(args: argparse.Namespace) -> int:
+    runs_path = Path(args.runs_file)
+    if not runs_path.is_file():
+        console.print(f"[red]Error:[/red] Runs log not found: {runs_path}")
+        return 1
+
+    rows = [
+        json.loads(line)
+        for line in runs_path.read_text(encoding="utf-8").splitlines()
+        if line.strip()
+    ]
+    if args.limit > 0:
+        rows = rows[-args.limit :]
+
+    table = Table(title="Aphrodite Experiment Runs (Before vs. After)")
+    table.add_column("Label", style="bold cyan")
+    table.add_column("Steps", justify="right")
+    table.add_column("Tools", justify="right")
+    table.add_column("Tokens (In/Tot)", justify="right")
+    table.add_column("Latency", justify="right")
+    table.add_column("Findings", justify="right")
+    table.add_column("Recall", justify="right")
+    table.add_column("Trace ID")
+
+    for r in rows:
+        recall_str = f"{r['recall']:.2f}" if r.get("recall") is not None else "—"
+        trace_short = (r.get("trace_id") or "—")[:12]
+        table.add_row(
+            str(r.get("label", "")),
+            str(r.get("steps", "")),
+            str(r.get("tool_calls", "")),
+            f"{r.get('input_tokens', 0)}/{r.get('total_tokens', 0)}",
+            f"{r.get('latency_s', 0)}s",
+            str(r.get("findings_count", 0)),
+            recall_str,
+            trace_short,
+        )
+    console.print(table)
+    return 0
+
+
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(prog="auditor", description="Sentry-traced Security Auditor Agent")
     sub = parser.add_subparsers(dest="command", required=True)
@@ -134,6 +233,8 @@ def main(argv: list[str] | None = None) -> int:
     p_audit.add_argument("target", nargs="?", default="target_app", help="Target repository directory")
     p_audit.add_argument("--ground-truth", default="eval/ground_truth.json", help="Path to ground_truth.json")
     p_audit.add_argument("--label", default="baseline", help="Experiment label (e.g. baseline, fix-1)")
+    p_audit.add_argument("--diff", action="store_true", help="Audit only git-changed files (PR/commit review mode)")
+    p_audit.add_argument("--export-md", default="", help="Write a Markdown security report to this path")
     p_audit.add_argument("--interactive", action="store_true", help="Enable multi-turn follow-up Q&A in the same Conversation")
     p_audit.set_defaults(func=cmd_audit)
 
@@ -145,6 +246,11 @@ def main(argv: list[str] | None = None) -> int:
     p_score.add_argument("findings_json")
     p_score.add_argument("--ground-truth", default="eval/ground_truth.json")
     p_score.set_defaults(func=cmd_score)
+
+    p_compare = sub.add_parser("compare", help="Display a side-by-side table of logged experiment runs")
+    p_compare.add_argument("--runs-file", default="experiments/runs.jsonl")
+    p_compare.add_argument("--limit", type=int, default=20)
+    p_compare.set_defaults(func=cmd_compare)
 
     args = parser.parse_args(argv)
     return args.func(args)

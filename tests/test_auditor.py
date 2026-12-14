@@ -3,17 +3,21 @@
 from __future__ import annotations
 
 import json
+import subprocess
 from pathlib import Path
 from types import SimpleNamespace
 
+import httpx2
 import pytest
 import sentry_sdk
+from openai import APIStatusError, BadRequestError
 from sentry_sdk.transport import Transport
 
 from auditor.agent import SecurityAuditorAgent
+from auditor.cli import export_markdown_report
 from auditor.config import Settings
 from auditor.eval import score_findings
-from auditor.tools import RepoTools
+from auditor.tools import RepoTools, get_git_changed_files
 from auditor.tracing import init_sentry
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
@@ -104,6 +108,8 @@ def test_sensitive_and_noisy_files_are_blocked(tmp_path: Path) -> None:
     (tmp_path / "main.py").write_text("print('ok')\n", encoding="utf-8")
     (tmp_path / ".env").write_text("API_KEY=supersecret\n", encoding="utf-8")
     (tmp_path / "private.pem").write_text("SECRET KEY\n", encoding="utf-8")
+    (tmp_path / "prices.csv").write_text("t,p\n1,2\n", encoding="utf-8")
+    (tmp_path / "run.log").write_text("INFO ok\n", encoding="utf-8")
     (tmp_path / "node_modules").mkdir()
     (tmp_path / "node_modules" / "pkg.js").write_text("module.exports={}\n", encoding="utf-8")
 
@@ -212,3 +218,128 @@ def test_agent_emits_sentry_genai_spans() -> None:
     )
     assert _attr(agent_span, "gen_ai.conversation.id") == "conv_test_123"
     assert _attr(agent_span, "gen_ai.agent.name") == "Security Auditor Agent"
+
+
+def _make_settings(max_steps: int = 6) -> Settings:
+    return Settings(
+        sentry_dsn="",
+        sentry_environment="test",
+        sentry_traces_sample_rate=1.0,
+        sentry_send_default_pii=True,
+        llm_base_url="http://localhost:11434/v1",
+        llm_api_key="test-key",
+        llm_model="openai/gpt-oss-120b",
+        agent_max_steps=max_steps,
+        agent_temperature=0.0,
+    )
+
+
+def test_bad_request_json_tool_hallucination_recovery() -> None:
+    """Verify agent recovers when model hallucinates a 'JSON' tool on final turn."""
+
+    class HallucinatingClient:
+        def __init__(self) -> None:
+            self.calls = 0
+            self.chat = SimpleNamespace(completions=SimpleNamespace(create=self._create))
+
+        def _create(self, **kwargs):
+            self.calls += 1
+            if self.calls == 1:
+                req = httpx2.Request("POST", "https://api.groq.com/openai/v1/chat/completions")
+                resp = httpx2.Response(400, request=req)
+                raise BadRequestError(
+                    "Tool call validation failed: attempted to call tool 'JSON' which was not in request.tools",
+                    response=resp,
+                    body=None,
+                )
+            msg = SimpleNamespace(
+                content=json.dumps({"summary": "Recovered cleanly", "findings": []}),
+                tool_calls=[],
+            )
+            usage = SimpleNamespace(prompt_tokens=50, completion_tokens=20, total_tokens=70)
+            return SimpleNamespace(choices=[SimpleNamespace(message=msg)], usage=usage)
+
+    agent = SecurityAuditorAgent(_make_settings(), TARGET_DIR, client=HallucinatingClient())
+    result = agent.run_audit()
+    assert result.summary == "Recovered cleanly"
+    assert result.findings == []
+
+
+def test_http_413_compaction_recovery() -> None:
+    """Verify HTTP 413 compacts bulky tool output and retries automatically."""
+
+    class Payload413Client:
+        def __init__(self) -> None:
+            self.calls = 0
+            self.chat = SimpleNamespace(completions=SimpleNamespace(create=self._create))
+
+        def _create(self, **kwargs):
+            self.calls += 1
+            if self.calls == 1:
+                tc = SimpleNamespace(
+                    id="call_big_read",
+                    function=SimpleNamespace(name="read_file", arguments='{"path": "app.py"}'),
+                )
+                msg = SimpleNamespace(content="", tool_calls=[tc])
+            elif self.calls == 2:
+                req = httpx2.Request("POST", "https://api.groq.com/openai/v1/chat/completions")
+                resp = httpx2.Response(413, request=req)
+                raise APIStatusError("Request too large", response=resp, body=None)
+            else:
+                msg = SimpleNamespace(
+                    content=json.dumps({"summary": "Recovered after 413 compaction", "findings": []}),
+                    tool_calls=[],
+                )
+            usage = SimpleNamespace(prompt_tokens=100, completion_tokens=30, total_tokens=130)
+            return SimpleNamespace(choices=[SimpleNamespace(message=msg)], usage=usage)
+
+    agent = SecurityAuditorAgent(_make_settings(), TARGET_DIR, client=Payload413Client())
+    result = agent.run_audit()
+    assert result.summary == "Recovered after 413 compaction"
+
+
+def test_loop_breaker_forces_synthesis_and_persists_message() -> None:
+    """Verify loop-breaker triggers after 2 duplicate reads and saves synthesized report to history."""
+
+    class LoopingClient:
+        def __init__(self) -> None:
+            self.calls = 0
+            self.chat = SimpleNamespace(completions=SimpleNamespace(create=self._create))
+
+        def _create(self, **kwargs):
+            self.calls += 1
+            if "tools" in kwargs:
+                tc = SimpleNamespace(
+                    id=f"call_dup_{self.calls}",
+                    function=SimpleNamespace(name="read_file", arguments='{"path": "db.py", "end_line": 400}'),
+                )
+                msg = SimpleNamespace(content="", tool_calls=[tc])
+            else:
+                msg = SimpleNamespace(
+                    content=json.dumps({"summary": "Synthesized after loop breaker", "findings": []}),
+                    tool_calls=[],
+                )
+            usage = SimpleNamespace(prompt_tokens=80, completion_tokens=20, total_tokens=100)
+            return SimpleNamespace(choices=[SimpleNamespace(message=msg)], usage=usage)
+
+    agent = SecurityAuditorAgent(_make_settings(max_steps=10), TARGET_DIR, client=LoopingClient())
+    result = agent.run_audit()
+    assert result.summary == "Synthesized after loop breaker"
+    assert result.steps == 4  # 1 real read + 2 duplicate hits + 1 forced synthesis
+    assert agent.messages[-1]["role"] == "assistant"
+    assert "Synthesized after loop breaker" in agent.messages[-1]["content"]
+
+
+def test_git_diff_and_markdown_export(tmp_path: Path) -> None:
+    subprocess.run(["git", "init"], cwd=tmp_path, check=True, capture_output=True)
+    (tmp_path / "changed.py").write_text("print('hi')\n", encoding="utf-8")
+    (tmp_path / "data.csv").write_text("a,b\n1,2\n", encoding="utf-8")
+    changed = get_git_changed_files(tmp_path)
+    assert changed == ["changed.py"]
+
+    agent = SecurityAuditorAgent(_make_settings(), TARGET_DIR, client=FakeOpenAIClient())
+    result = agent.run_audit(focus_files=["db.py"])
+    md_path = export_markdown_report(result, tmp_path / "report.md")
+    text = md_path.read_text(encoding="utf-8")
+    assert "# Security Audit Report" in text
+    assert "SQL Injection in search_notes" in text

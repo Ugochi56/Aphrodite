@@ -11,7 +11,7 @@ from pathlib import Path
 from typing import Any, Callable
 
 import sentry_sdk
-from openai import BadRequestError, OpenAI
+from openai import APIStatusError, BadRequestError, OpenAI
 
 from auditor.config import Settings
 from auditor.tools import TOOL_SCHEMAS, RepoTools
@@ -122,17 +122,33 @@ class SecurityAuditorAgent:
         if self.on_progress is not None:
             self.on_progress(message)
 
-    def run_audit(self, prompt: str | None = None) -> AuditRunResult:
-        """Run a full security audit on target_dir."""
-        user_prompt = prompt or (
-            "Audit the target repository (root is '.') for security vulnerabilities. "
-            "Inspect source files and dependencies efficiently, then return the JSON findings report."
-        )
-        return self._run_turn(user_prompt=user_prompt, turn_label="audit")
+    def run_audit(
+        self,
+        prompt: str | None = None,
+        *,
+        focus_files: list[str] | None = None,
+    ) -> AuditRunResult:
+        """Run a full or diff-scoped security audit on target_dir."""
+        mode = "diff" if focus_files is not None else "full"
+        if prompt:
+            user_prompt = prompt
+        elif focus_files is not None:
+            file_list = ", ".join(focus_files)
+            user_prompt = (
+                f"Audit ONLY these git-changed files in the repository (root is '.'): [{file_list}]. "
+                "Use read_files on these changed files directly (skip list_files), run dependency_audit "
+                "only if requirements.txt is among them, then return the JSON findings report."
+            )
+        else:
+            user_prompt = (
+                "Audit the target repository (root is '.') for security vulnerabilities. "
+                "Inspect source files and dependencies efficiently, then return the JSON findings report."
+            )
+        return self._run_turn(user_prompt=user_prompt, turn_label="audit", mode=mode)
 
     def ask_followup(self, question: str) -> AuditRunResult:
         """Ask a follow-up question in the same Sentry Conversation."""
-        return self._run_turn(user_prompt=question, turn_label="followup")
+        return self._run_turn(user_prompt=question, turn_label="followup", mode="followup")
 
     def _compact_old_tool_outputs(self, keep_recent_tool_msgs: int = 1) -> int:
         """Trim older bulky file-read outputs in conversation history to stay under TPM limits.
@@ -163,7 +179,7 @@ class SecurityAuditorAgent:
                 compacted += 1
         return compacted
 
-    def _run_turn(self, *, user_prompt: str, turn_label: str) -> AuditRunResult:
+    def _run_turn(self, *, user_prompt: str, turn_label: str, mode: str = "full") -> AuditRunResult:
         run_id = uuid.uuid4().hex[:10]
         if turn_label == "followup":
             self._compact_old_tool_outputs(keep_recent_tool_msgs=0)
@@ -185,8 +201,10 @@ class SecurityAuditorAgent:
             turn_label=turn_label,
         ) as agent_span:
             result.trace_id = current_trace_id()
+            agent_span.set_attribute("auditor.mode", mode)
 
             tool_validation_retries = 0
+            payload_413_retries = 0
             compacted_count = 0
             loop_breaker_triggered = False
             finished_normally = False
@@ -241,6 +259,23 @@ class SecurityAuditorAgent:
                             }
                         )
                         continue
+                except APIStatusError as exc:
+                    if getattr(exc, "status_code", None) != 413 or payload_413_retries >= 2:
+                        raise
+                    payload_413_retries += 1
+                    newly_compacted = self._compact_old_tool_outputs(keep_recent_tool_msgs=0)
+                    compacted_count += newly_compacted
+                    self._emit(
+                        f"  ! HTTP 413 payload too large — compacted {newly_compacted} tool output(s) and retrying..."
+                    )
+                    sentry_sdk.add_breadcrumb(
+                        category="gen_ai.payload_recovery",
+                        message=f"Recovered from HTTP 413 at step {step} by compacting {newly_compacted} tool output(s)",
+                        level="warning",
+                    )
+                    if newly_compacted == 0:
+                        raise
+                    continue
 
                 usage = getattr(response, "usage", None)
                 if usage is not None:
@@ -355,6 +390,7 @@ class SecurityAuditorAgent:
                     result.total_tokens += getattr(usage, "total_tokens", 0) or 0
                 result.steps += 1
                 result.raw_response = synth_resp.choices[0].message.content or ""
+                self.messages.append({"role": "assistant", "content": result.raw_response})
                 parsed = extract_json_payload(result.raw_response)
                 result.summary = str(parsed.get("summary", ""))
                 findings = parsed.get("findings", [])
@@ -377,6 +413,7 @@ class SecurityAuditorAgent:
             agent_span.set_attribute("auditor.tool_calls", result.tool_calls)
             agent_span.set_attribute("auditor.findings_count", len(result.findings))
             agent_span.set_attribute("auditor.tool_validation_retries", tool_validation_retries)
+            agent_span.set_attribute("auditor.payload_413_retries", payload_413_retries)
             agent_span.set_attribute("auditor.compacted_tool_outputs", compacted_count)
             agent_span.set_attribute("auditor.duplicate_read_hits", self.tools.duplicate_read_hits)
             agent_span.set_attribute("auditor.loop_breaker_triggered", loop_breaker_triggered)
