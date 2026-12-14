@@ -5,6 +5,7 @@ from __future__ import annotations
 import argparse
 import json
 import sys
+from dataclasses import replace
 from pathlib import Path
 
 from rich.console import Console
@@ -103,6 +104,8 @@ def export_markdown_report(result: AuditRunResult, output_path: str | Path) -> P
 
 def cmd_audit(args: argparse.Namespace) -> int:
     settings = Settings.from_env()
+    if args.model:
+        settings = replace(settings, llm_model=args.model.strip())
     if not settings.llm_api_key:
         console.print("[red]Error:[/red] LLM_API_KEY is not set. Copy .env.example to .env and fill it in.")
         return 1
@@ -200,6 +203,7 @@ def cmd_compare(args: argparse.Namespace) -> int:
 
     table = Table(title="Aphrodite Experiment Runs (Before vs. After)")
     table.add_column("Label", style="bold cyan")
+    table.add_column("Model")
     table.add_column("Steps", justify="right")
     table.add_column("Tools", justify="right")
     table.add_column("Tokens (In/Tot)", justify="right")
@@ -211,8 +215,10 @@ def cmd_compare(args: argparse.Namespace) -> int:
     for r in rows:
         recall_str = f"{r['recall']:.2f}" if r.get("recall") is not None else "—"
         trace_short = (r.get("trace_id") or "—")[:12]
+        model_short = str(r.get("model", "—")).split("/")[-1]
         table.add_row(
             str(r.get("label", "")),
+            model_short,
             str(r.get("steps", "")),
             str(r.get("tool_calls", "")),
             f"{r.get('input_tokens', 0)}/{r.get('total_tokens', 0)}",
@@ -233,6 +239,7 @@ def main(argv: list[str] | None = None) -> int:
     p_audit.add_argument("target", nargs="?", default="target_app", help="Target repository directory")
     p_audit.add_argument("--ground-truth", default="eval/ground_truth.json", help="Path to ground_truth.json")
     p_audit.add_argument("--label", default="baseline", help="Experiment label (e.g. baseline, fix-1)")
+    p_audit.add_argument("--model", default="", help="Override LLM_MODEL from .env for multi-model benchmarking")
     p_audit.add_argument("--diff", action="store_true", help="Audit only git-changed files (PR/commit review mode)")
     p_audit.add_argument("--export-md", default="", help="Write a Markdown security report to this path")
     p_audit.add_argument("--interactive", action="store_true", help="Enable multi-turn follow-up Q&A in the same Conversation")
