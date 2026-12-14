@@ -40,6 +40,16 @@ Across two targets — a deliberately vulnerable 5-file Flask benchmark (`target
 | **Fix 3 (`record_finding` + range cache)** | `508637720987...` | 15 | 38,479 *(−33.0%)* | 191.7s *(−44.5%)* | Model bypassed `(path, start, end)` cache by changing `end_line=200→400`, **0 findings** |
 | **Fix 4 (Full-file guard + loop-breaker)** | `92294cf4938c...` | **11** | **29,449 (−48.8%)** | **77.3s (−77.6%, 4.5× faster)** | Loop-breaker fired on duplicate read #2 → **5 real findings** |
 
+### Open-Weight Model Showdown (`target_app/`, 5 files, 11 seeded vulnerabilities)
+
+| Model (Groq) | Sentry Trace | Steps | Tool Calls | Total Tokens | Latency | Precision | Recall | Trace Behavior |
+|---|---|---:|---:|---:|---:|---:|---:|---|
+| **`openai/gpt-oss-120b`** | `e04d3bd25713...` | **4** | **3** | **10,083** | **11.6s** | **100%** | **100% (11/11)** | Clean batching, 0 retries |
+| **`qwen/qwen3.8-27b`** | `8d71cedc3943...` | 7 | 9 | 17,787 | 66.1s | 77.8% | 63.6% (7/11) | Hit loop-breaker at Step 6; hallucinated `utils.py:15` |
+| **`openai/gpt-oss-20b`** | `656567745f1c...` | 16 | 14 | 79,603 | 485.5s | **100%** | 54.5% (6/11) | Called `record_finding` 1-by-1; triggered **HTTP 413 self-healing recovery** at Step 11 |
+
+> **Key insight:** In multi-step agent loops, a smaller model isn't cheaper or faster — `gpt-oss-20b` burned **7.9× more tokens** and took **42× longer** than `gpt-oss-120b` because extra tool turns compound input tokens and trigger rate limits.
+
 Full failure log: [experiments/FAILURE_LOG.md](experiments/FAILURE_LOG.md)
 
 ---
