@@ -5,6 +5,8 @@ from __future__ import annotations
 import json
 import re
 import subprocess
+import urllib.error
+import urllib.request
 from pathlib import Path
 from typing import Any
 
@@ -265,6 +267,67 @@ IGNORED_FILENAMES = {
 SENSITIVE_EXTENSIONS = {".pem", ".key", ".p12", ".pfx", ".jks"}
 
 
+def _parse_uv_lock(lock_path: Path) -> dict[str, str]:
+    """Extract {normalized_pkg_name: version} from a uv.lock file."""
+    if not lock_path.is_file():
+        return {}
+    versions: dict[str, str] = {}
+    current_name: str | None = None
+    for raw_line in lock_path.read_text(encoding="utf-8", errors="replace").splitlines():
+        line = raw_line.strip()
+        if line == "[[package]]":
+            current_name = None
+            continue
+        if line.startswith("name = "):
+            current_name = line.split("=", 1)[1].strip().strip('"').lower().replace("_", "-")
+        elif current_name and line.startswith("version = "):
+            versions[current_name] = line.split("=", 1)[1].strip().strip('"')
+            current_name = None
+    return versions
+
+
+def _parse_requirement_line(raw_line: str) -> tuple[str, str | None, bool] | None:
+    """Parse a requirements.txt line into (package_name, exact_version_or_None, is_pinned)."""
+    line = raw_line.split("#", 1)[0].strip()
+    if not line or line.startswith(("-", "git+", "http://", "https://")):
+        return None
+    # Strip environment markers (e.g. ; python_version >= "3.11")
+    line = line.split(";", 1)[0].strip()
+    match = re.match(r"^([A-Za-z0-9_.\-]+)(?:\[[^\]]+\])?\s*(.*)$", line)
+    if not match:
+        return None
+    pkg_name = match.group(1)
+    spec = match.group(2).strip()
+    eq_match = re.match(r"^==\s*([^\s,;]+)", spec)
+    if eq_match:
+        return pkg_name, eq_match.group(1), True
+    return pkg_name, None, False
+
+
+def _query_osv_batch(packages: list[tuple[str, str]]) -> list[list[dict[str, Any]]] | None:
+    """Query OSV.dev batch API for PyPI vulnerabilities in a single HTTP request."""
+    if not packages:
+        return []
+    payload = {
+        "queries": [
+            {"package": {"name": name, "ecosystem": "PyPI"}, "version": version}
+            for name, version in packages
+        ]
+    }
+    req = urllib.request.Request(
+        "https://api.osv.dev/v1/querybatch",
+        data=json.dumps(payload).encode("utf-8"),
+        headers={"Content-Type": "application/json", "User-Agent": "Aphrodite-Auditor/0.1"},
+        method="POST",
+    )
+    try:
+        with urllib.request.urlopen(req, timeout=8) as resp:
+            data = json.loads(resp.read().decode("utf-8"))
+        return [item.get("vulns", []) for item in data.get("results", [])]
+    except (urllib.error.URLError, TimeoutError, json.JSONDecodeError, OSError):
+        return None
+
+
 def _is_sensitive_file(path: Path) -> bool:
     name = path.name.lower()
     if name == ".env" or (name.startswith(".env.") and name != ".env.example"):
@@ -515,58 +578,96 @@ class RepoTools:
         if not req_file.is_file():
             return {"error": f"Requirements file not found: {requirements_path}"}
 
-        # Try pip-audit first if installed; fall back cleanly to offline advisory DB.
-        try:
-            proc = subprocess.run(
-                ["pip-audit", "-r", str(req_file), "--format", "json"],
-                capture_output=True,
-                text=True,
-                timeout=15,
-                check=False,
-            )
-            if proc.returncode in (0, 1) and proc.stdout.strip().startswith("{"):
-                return {"source": "pip-audit", "raw": json.loads(proc.stdout)}
-        except (FileNotFoundError, subprocess.TimeoutExpired, json.JSONDecodeError):
-            pass
+        rel_req = str(req_file.relative_to(self.root)).replace("\\", "/")
+        lock_versions = _parse_uv_lock(self.root / "uv.lock")
+        has_lockfile = bool(lock_versions) or (self.root / "poetry.lock").is_file()
 
-        findings: list[dict[str, Any]] = []
+        parsed_entries: list[dict[str, Any]] = []
+        unpinned_without_lock: list[str] = []
+
         for line_no, raw_line in enumerate(
             req_file.read_text(encoding="utf-8", errors="replace").splitlines(),
             start=1,
         ):
-            line = raw_line.strip()
-            if not line or line.startswith("#"):
+            parsed = _parse_requirement_line(raw_line)
+            if parsed is None:
                 continue
-            if "==" in line:
-                pkg, version = [part.strip() for part in line.split("==", 1)]
-                for advisory in KNOWN_ADVISORIES.get(pkg.lower(), []):
-                    if version in advisory["affected_versions"]:
-                        findings.append(
+            pkg, exact_ver, is_pinned = parsed
+            norm_pkg = pkg.lower().replace("_", "-")
+            resolved_ver = exact_ver or lock_versions.get(norm_pkg)
+            if resolved_ver:
+                parsed_entries.append(
+                    {
+                        "line": line_no,
+                        "package": pkg,
+                        "norm_pkg": norm_pkg,
+                        "version": resolved_ver,
+                        "version_source": "requirements.txt" if is_pinned else "uv.lock",
+                    }
+                )
+            elif not has_lockfile:
+                unpinned_without_lock.append(f"{pkg} (line {line_no})")
+
+        vulnerabilities: list[dict[str, Any]] = []
+        source = "osv.dev"
+
+        osv_results = _query_osv_batch([(e["package"], e["version"]) for e in parsed_entries])
+        if osv_results is not None and len(osv_results) == len(parsed_entries):
+            for entry, vulns in zip(parsed_entries, osv_results):
+                for v in vulns:
+                    vuln_id = v.get("id", "OSV-UNKNOWN")
+                    # Enrich with offline advisory summary/severity if present
+                    offline = next(
+                        (
+                            adv
+                            for adv in KNOWN_ADVISORIES.get(entry["norm_pkg"], [])
+                            if entry["version"] in adv["affected_versions"]
+                        ),
+                        None,
+                    )
+                    vulnerabilities.append(
+                        {
+                            "file": rel_req,
+                            "line": entry["line"],
+                            "package": entry["package"],
+                            "version": entry["version"],
+                            "version_source": entry["version_source"],
+                            "advisory_id": vuln_id,
+                            "severity": offline["severity"] if offline else "high",
+                            "summary": (
+                                offline["summary"]
+                                if offline
+                                else f"Known PyPI advisory {vuln_id} affects {entry['package']}=={entry['version']}."
+                            ),
+                            "fixed_in": offline["fixed_in"] if offline else "Upgrade to latest patched release",
+                        }
+                    )
+        else:
+            source = "offline-advisory-db"
+            for entry in parsed_entries:
+                for advisory in KNOWN_ADVISORIES.get(entry["norm_pkg"], []):
+                    if entry["version"] in advisory["affected_versions"]:
+                        vulnerabilities.append(
                             {
-                                "file": str(req_file.relative_to(self.root)).replace("\\", "/"),
-                                "line": line_no,
-                                "package": pkg,
-                                "version": version,
+                                "file": rel_req,
+                                "line": entry["line"],
+                                "package": entry["package"],
+                                "version": entry["version"],
+                                "version_source": entry["version_source"],
                                 "advisory_id": advisory["id"],
                                 "severity": advisory["severity"],
                                 "summary": advisory["summary"],
                                 "fixed_in": advisory["fixed_in"],
                             }
                         )
-            else:
-                findings.append(
-                    {
-                        "file": str(req_file.relative_to(self.root)).replace("\\", "/"),
-                        "line": line_no,
-                        "package": line,
-                        "version": "unpinned",
-                        "advisory_id": "UNPINNED-DEP",
-                        "severity": "low",
-                        "summary": "Dependency version is not pinned.",
-                        "fixed_in": "Pin exact version",
-                    }
-                )
-        return {"source": "offline-advisory-db", "vulnerabilities": findings}
+
+        return {
+            "source": source,
+            "packages_checked": len(parsed_entries),
+            "lockfile_used": "uv.lock" if lock_versions else None,
+            "vulnerabilities": vulnerabilities,
+            "unpinned_without_lockfile": unpinned_without_lock,
+        }
 
     def execute(self, tool_name: str, arguments: dict[str, Any], tool_call_id: str) -> str:
         """Dispatch a tool call wrapped in a Sentry gen_ai.execute_tool span."""

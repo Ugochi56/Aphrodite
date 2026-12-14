@@ -96,9 +96,9 @@ def test_repo_tools_and_sandboxing() -> None:
     assert any(m["file"] == "utils.py" for m in search_out["matches"])
 
     dep_out = tools.dependency_audit("requirements.txt")
-    assert dep_out["source"] in {"pip-audit", "offline-advisory-db"}
-    if dep_out["source"] == "offline-advisory-db":
-        assert len(dep_out["vulnerabilities"]) >= 3
+    assert dep_out["source"] in {"osv.dev", "offline-advisory-db"}
+    assert dep_out["packages_checked"] == 4
+    assert len(dep_out["vulnerabilities"]) >= 3
 
     with pytest.raises(ValueError, match="escapes target root"):
         tools.read_file("../pyproject.toml")
@@ -343,3 +343,23 @@ def test_git_diff_and_markdown_export(tmp_path: Path) -> None:
     text = md_path.read_text(encoding="utf-8")
     assert "# Security Audit Report" in text
     assert "SQL Injection in search_notes" in text
+
+
+def test_dependency_audit_resolves_uv_lock_without_unpinned_spam(tmp_path: Path, monkeypatch) -> None:
+    (tmp_path / "requirements.txt").write_text("Flask>=2.0\nrequests\n", encoding="utf-8")
+    (tmp_path / "uv.lock").write_text(
+        '[[package]]\nname = "flask"\nversion = "2.0.1"\n\n'
+        '[[package]]\nname = "requests"\nversion = "2.32.3"\n',
+        encoding="utf-8",
+    )
+    # Force offline fallback for deterministic unit test
+    monkeypatch.setattr("auditor.tools._query_osv_batch", lambda pkgs: None)
+    tools = RepoTools(tmp_path)
+    out = tools.dependency_audit("requirements.txt")
+    assert out["lockfile_used"] == "uv.lock"
+    assert out["packages_checked"] == 2
+    assert out["unpinned_without_lockfile"] == []
+    assert len(out["vulnerabilities"]) == 1
+    assert out["vulnerabilities"][0]["package"] == "Flask"
+    assert out["vulnerabilities"][0]["version"] == "2.0.1"
+    assert out["vulnerabilities"][0]["version_source"] == "uv.lock"
