@@ -6,7 +6,7 @@ It audits codebases using an open-weight model (`openai/gpt-oss-120b` via Groq's
 ## Why This Exists
 
 Terminal logs tell you *that* an agent was slow or failed. **Sentry Agent Tracing** tells you *why*.
-Across two targets — a deliberately vulnerable 5-file Flask benchmark (`target_app/`) and a real 15-file Python trading app (`nexus_core_edition`) — Sentry traces exposed **6 real agent failures** that were invisible in standard CLI output:
+Across three targets — a deliberately vulnerable 5-file Flask benchmark (`target_app/`), a real 15-file Python trading app (`nexus_core_edition`), and a 60-file Python repo (`Hermes`) — plus a **3-way open-weight Groq model showdown**, Sentry traces exposed **10 real agent failures** invisible in standard CLI output:
 
 1. **Broken Step 1 tool call** (`list_files(subdir="target_app")` → `Not a directory`).
 2. **85% hidden latency (45.5s of 53.76s)** spent in silent Groq HTTP 429 rate-limit retries caused by a 1-file-per-turn loop.
@@ -14,6 +14,8 @@ Across two targets — a deliberately vulnerable 5-file Flask benchmark (`target
 4. **Unhandled HTTP 400 crash (`PYTHON-2`)** when `openai/gpt-oss-120b` hallucinated a tool named `JSON`.
 5. **Unhandled HTTP 413 crash (`PYTHON-4`)** when unbounded `read_files` batching hit Groq's 8,000 TPM limit on a real 15-file repo.
 6. **Compaction amnesia loop (`308336ff3395...`)** where naive mid-turn compaction caused the agent to re-read `main.py` 3× across 15 steps (57,467 tokens / 5.75 minutes / 0 findings) — solved with a full-file duplicate-read guard and a loop-breaker with forced JSON synthesis.
+7. **Smaller-model pitfalls (`qwen/qwen3.8-27b`, `openai/gpt-oss-20b`)** — premature compaction, `'Tool choice is none'` synthesis errors, and live **HTTP 413 self-healing compaction recovery** on Step 11.
+8. **Real-repo dependency & diff noise (`Hermes`, `--diff`)** — replaced slow `pip-audit` subprocesses and false `UNPINNED-DEP` spam with `uv.lock` version resolution + live **OSV.dev** batch API, data-file filters (`.csv`, `.log`), and Markdown exclusion in `--diff` mode.
 
 ---
 
@@ -158,14 +160,15 @@ ai.pipeline — security_auditor.audit
     ├── gen_ai.execute_tool — execute_tool list_files
     ├── gen_ai.execute_tool — execute_tool read_files
     ├── gen_ai.execute_tool — execute_tool dependency_audit
-    │   └── subprocess — pip-audit ...
+    │   └── http.client — POST https://api.osv.dev/v1/querybatch (live PyPI CVE check)
     └── gen_ai.chat — chat openai/gpt-oss-120b           (final JSON synthesis)
 ```
 
 Custom agent telemetry attached to `gen_ai.invoke_agent`:
 - `gen_ai.conversation.id` (groups multi-turn `--interactive` follow-ups in **Explore → Agents → Conversations**)
+- `auditor.mode` (`full` | `diff` | `followup`)
 - `auditor.steps`, `auditor.tool_calls`, `auditor.findings_count`
-- `auditor.tool_validation_retries`, `auditor.compacted_tool_outputs`
+- `auditor.tool_validation_retries`, `auditor.payload_413_retries`, `auditor.compacted_tool_outputs`
 - `auditor.duplicate_read_hits`, `auditor.loop_breaker_triggered`
 
 ---
@@ -193,14 +196,24 @@ uv run auditor smoke-trace target_app
 # Benchmark against the seeded vulnerable app
 uv run auditor audit target_app --label baseline
 
+# Multi-model benchmarking (no .env edit needed)
+uv run auditor audit target_app --model qwen/qwen3.8-27b --label qwen3.8-27b
+uv run auditor audit target_app --model openai/gpt-oss-20b --label gpt-oss-20b
+
 # Interactive multi-turn triage (groups all turns in Sentry Conversations)
 uv run auditor audit target_app --label interactive-demo --interactive
 
-# Audit any local repository (automatically skips .env, keys, node_modules, lockfiles)
-uv run auditor audit /path/to/your/repo --label my-repo --ground-truth ""
+# Audit any local repository + export PR-ready Markdown report
+uv run auditor audit /path/to/your/repo --label my-repo --ground-truth "" --export-md report.md
+
+# Audit ONLY git-changed code files (fast PR / commit review mode)
+uv run auditor audit /path/to/your/repo --diff --label pr-check --ground-truth ""
+
+# Compare all logged experiment runs side-by-side
+uv run auditor compare
 ```
 
-### 5. Run Tests
+### 5. Run Tests (10 Unit Tests)
 ```bash
 uv run pytest -v
 ```
@@ -210,10 +223,11 @@ uv run pytest -v
 ## Repository Structure
 
 - `src/auditor/tracing.py` — Sentry SDK v3 init (`OpenAIIntegration`, `data_collection.gen_ai`), `gen_ai.invoke_agent`, `gen_ai.execute_tool`, and `set_conversation_id`.
-- `src/auditor/tools.py` — Sandboxed `list_files`, token-budgeted `read_files`, `read_file` (with full-file duplicate-read guard), `search_code`, `dependency_audit`, and `record_finding`, plus secret/noisy-file guards.
-- `src/auditor/agent.py` — Tool-calling audit loop with `BadRequestError` tool-hallucination recovery, history compaction, loop-breaker forced synthesis, and live progress output.
+- `src/auditor/tools.py` — Sandboxed `list_files`, token-budgeted `read_files`, `read_file` (with full-file duplicate-read guard), `search_code`, `dependency_audit` (`uv.lock` resolution + live OSV.dev batch API + offline fallback), `record_finding`, `get_git_changed_files()` for `--diff`, plus secret/data-file guards.
+- `src/auditor/agent.py` — Tool-calling audit loop with `BadRequestError` tool-hallucination recovery, self-healing HTTP 413 compaction retry, `18,000`-char compaction threshold, loop-breaker forced synthesis (with flattened-history fallback), and live progress output.
+- `src/auditor/cli.py` — CLI commands (`audit`, `smoke-trace`, `score`, `compare`) with `--model`, `--diff`, `--export-md`, and `--interactive`.
 - `src/auditor/eval.py` — Precision/recall scorer against `eval/ground_truth.json` and JSONL run logger.
 - `target_app/` — Deliberately vulnerable Flask demo app (do not deploy).
 - `eval/ground_truth.json` — Ground-truth manifest for reproducible scoring.
-- `experiments/FAILURE_LOG.md` — Complete log of real Sentry traces, root causes, fixes, and before/after metrics.
-- `tests/test_auditor.py` — Unit tests verifying tools, secret guards, char-budget pagination, scorer, and Sentry v3 span emission.
+- `experiments/FAILURE_LOG.md` — Complete log of all 10 real Sentry traces, root causes, fixes, and before/after metrics.
+- `tests/test_auditor.py` — 10 unit tests verifying tools, secret/data guards, char-budget pagination, HTTP 400/413 recovery, loop-breaker synthesis, `--diff`, Markdown export, `uv.lock` resolution, scorer, and Sentry v3 span emission.
