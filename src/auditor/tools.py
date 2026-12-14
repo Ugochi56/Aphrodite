@@ -398,8 +398,13 @@ def get_git_changed_files(target_root: str | Path) -> list[str]:
             rel_path = full.relative_to(root)
         except ValueError:
             continue
-        if full.is_file() and not _is_ignored_path(rel_path):
-            filtered.append(str(rel_path).replace("\\", "/"))
+        if not full.is_file() or _is_ignored_path(rel_path):
+            continue
+        # In --diff mode, skip prose docs (Markdown / plain text) unless it's a requirements file
+        suffix = rel_path.suffix.lower()
+        if suffix == ".md" or (suffix == ".txt" and "requirements" not in rel_path.name.lower()):
+            continue
+        filtered.append(str(rel_path).replace("\\", "/"))
     return filtered
 
 

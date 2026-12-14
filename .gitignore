@@ -4,6 +4,7 @@ __pycache__/
 .pytest_cache/
 .env
 experiments/findings_*.json
+experiments/*_report.md
 experiments/runs.jsonl
 dist/
 *.egg-info/
