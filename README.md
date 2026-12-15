@@ -1,29 +1,37 @@
-# Aphrodite — Sentry-Traced AI Security Auditor Agent
+# Aphrodite
 
-**Aphrodite** is a Python AI security-auditing agent built for the **Sentry Agent Tracing Challenge (`#sentrychallenge`)**.
-It audits codebases using an open-weight model (`openai/gpt-oss-120b` via Groq's OpenAI-compatible API) and instruments every agent loop, LLM call, tool execution, token count, and multi-turn triage conversation with **Sentry SDK v3 Agent Tracing**.
+**A Sentry-traced AI security auditor for Python codebases and pull requests.**
 
-## Why This Exists
+[![Python 3.11+](https://img.shields.io/badge/python-3.11%2B-blue.svg)](https://www.python.org/downloads/)
+[![Sentry SDK v3](https://img.shields.io/badge/Sentry-SDK%20v3%20Agent%20Tracing-362D59.svg)](https://docs.sentry.io/platforms/python/agent-tracing/)
+[![Tests](https://img.shields.io/badge/tests-10%20passing-brightgreen.svg)](tests/test_auditor.py)
 
-Terminal logs tell you *that* an agent was slow or failed. **Sentry Agent Tracing** tells you *why*.
-Across three targets — a deliberately vulnerable 5-file Flask benchmark (`target_app/`), a real 15-file Python trading app (`nexus_core_edition`), and a 60-file Python repo (`Hermes`) — plus a **3-way open-weight Groq model showdown**, Sentry traces exposed **10 real agent failures** invisible in standard CLI output:
+Aphrodite is a lightweight, open-source security-auditing agent built with Python, an OpenAI-compatible open-weight model (`openai/gpt-oss-120b` on Groq by default), and **Sentry SDK v3 Agent Tracing**. Point it at a local repository—or just your latest `git diff`—and it inspects source code and dependencies, reports verified findings with exact file/line fixes, and streams every model call, tool call, token count, and multi-turn triage conversation to Sentry.
 
-1. **Broken Step 1 tool call** (`list_files(subdir="target_app")` → `Not a directory`).
-2. **85% hidden latency (45.5s of 53.76s)** spent in silent Groq HTTP 429 rate-limit retries caused by a 1-file-per-turn loop.
-3. **Missed vulnerabilities** (hardcoded `JWT_SECRET` and `debug=True`).
-4. **Unhandled HTTP 400 crash (`PYTHON-2`)** when `openai/gpt-oss-120b` hallucinated a tool named `JSON`.
-5. **Unhandled HTTP 413 crash (`PYTHON-4`)** when unbounded `read_files` batching hit Groq's 8,000 TPM limit on a real 15-file repo.
-6. **Compaction amnesia loop (`308336ff3395...`)** where naive mid-turn compaction caused the agent to re-read `main.py` 3× across 15 steps (57,467 tokens / 5.75 minutes / 0 findings) — solved with a full-file duplicate-read guard and a loop-breaker with forced JSON synthesis.
-7. **Smaller-model pitfalls (`qwen/qwen3.8-27b`, `openai/gpt-oss-20b`)** — premature compaction, `'Tool choice is none'` synthesis errors, and live **HTTP 413 self-healing compaction recovery** on Step 11.
-8. **Real-repo dependency & diff noise (`Hermes`, `--diff`)** — replaced slow `pip-audit` subprocesses and false `UNPINNED-DEP` spam with `uv.lock` version resolution + live **OSV.dev** batch API, data-file filters (`.csv`, `.log`), and Markdown exclusion in `--diff` mode.
+Built for the **[DEV × Sentry Agent Tracing Challenge](https://dev.to/challenges/sentry-2026-12-02)** (`#devchallenge`, `#sentrychallenge`).
 
 ---
 
-## Verified Before / After Results
+## Why This Project Exists
 
-### Benchmark Target (`target_app/`, 5 files, 11 seeded vulnerabilities)
+Terminal logs tell you *that* an AI agent was slow or failed. **Sentry Agent Tracing** tells you *why*.
 
-| Metric | Baseline (`fb1f45a5...`) | Fix 1 (`e04d3bd2...`) | Improvement |
+Across three repositories—a deliberately vulnerable 5-file Flask benchmark (`target_app/`), a real 15-file Python app (`nexus_core_edition`), and a 60-file Python repo (`Hermes`)—plus a 3-way Groq open-weight model benchmark, Sentry traces exposed **10 real failures** that were invisible in CLI output:
+
+- **Hidden rate-limit retries:** 85% of baseline runtime (`45.5s` of `53.76s`) was silent HTTP 429 backoff inside the OpenAI SDK, triggered by reading 1 file per turn.
+- **Broken & hallucinated tool calls:** A Step 1 root-path bug (`list_files(subdir="target_app")`), an open-weight hallucinated `'JSON'` tool (`PYTHON-2`), and a `'Tool choice is none'` crash on 20B models.
+- **Scaling cliffs:** Unbounded batching hit Groq's 8,000 TPM ceiling (`PYTHON-4`, HTTP 413), while naive mid-turn compaction caused **compaction amnesia**—a 5.75-minute, 57K-token loop re-reading `main.py` three times.
+- **Smaller ≠ cheaper in agent loops:** On the same 11-bug benchmark, 6× smaller `gpt-oss-20b` burned **7.9× more tokens** and ran **42× slower** than `gpt-oss-120b`.
+
+Every failure, trace ID, root cause, and fix is logged in [`experiments/FAILURE_LOG.md`](experiments/FAILURE_LOG.md).
+
+---
+
+## Verified Results
+
+### 1. Benchmark Target (`target_app/`, 5 files, 11 seeded bugs)
+
+| Metric | Baseline (`fb1f45a5...`) | After Fix 1 (`e04d3bd2...`) | Change |
 |---|---:|---:|---:|
 | **LLM Steps** | 9 | **4** | **−55.6%** |
 | **Tool Calls** | 8 (1 broken, 1 redundant) | **3** (0 broken, 0 redundant) | **−62.5%** |
@@ -31,32 +39,138 @@ Across three targets — a deliberately vulnerable 5-file Flask benchmark (`targ
 | **Input Tokens** | 14,194 | **7,123** | **−49.8%** |
 | **Total Tokens** | 17,178 | **10,083** | **−41.3%** |
 | **Latency** | 53.76s *(~45.5s hidden 429s)* | **11.60s** *(0 retries)* | **−78.4% (4.6× faster)** |
-| **Bugs Found** | 9 / 11 (81.8% recall) | **11 / 11 (100% recall, 100% precision)** | **+2 bugs caught** |
+| **Recall / Precision** | 9/11 (81.8%) / 100% | **11/11 (100%) / 100%** | **+2 bugs caught** |
 
-### Real-World Scaling Target (`nexus_core_edition`, 15 files)
+### 2. Real-World Scaling (`nexus_core_edition`, 15 files)
 
 | Stage | Sentry Trace / Issue | Steps | Total Tokens | Latency | Outcome |
 |---|---|---:|---:|---:|---|
 | **Fix 1 (Unbounded batch)** | `PYTHON-4` | — | 10,106 req | Crash | HTTP 413 Request Too Large (>8,000 TPM) |
 | **Fix 2 (Compaction amnesia)** | `308336ff3395...` | 15 | 57,467 | 345.2s *(5.75m)* | Infinite re-read loop, **0 findings** |
-| **Fix 3 (`record_finding` + range cache)** | `508637720987...` | 15 | 38,479 *(−33.0%)* | 191.7s *(−44.5%)* | Model bypassed `(path, start, end)` cache by changing `end_line=200→400`, **0 findings** |
-| **Fix 4 (Full-file guard + loop-breaker)** | `92294cf4938c...` | **11** | **29,449 (−48.8%)** | **77.3s (−77.6%, 4.5× faster)** | Loop-breaker fired on duplicate read #2 → **5 real findings** |
+| **Fix 3 (`record_finding` + range cache)** | `508637720987...` | 15 | 38,479 *(−33.0%)* | 191.7s *(−44.5%)* | Bypassed cache via `end_line=200→400`, **0 findings** |
+| **Fix 4 (Full-file guard + loop-breaker)** | `92294cf4938c...` | **11** | **29,449 (−48.8%)** | **77.3s (−77.6%, 4.5× faster)** | Loop-breaker fired on duplicate read #2 → **5 findings** |
 
-### Open-Weight Model Showdown (`target_app/`, 5 files, 11 seeded vulnerabilities)
+### 3. Open-Weight Model Showdown (`target_app/`, 11 seeded bugs)
 
-| Model (Groq) | Sentry Trace | Steps | Tool Calls | Total Tokens | Latency | Precision | Recall | Trace Behavior |
+| Model (Groq) | Sentry Trace | Steps | Tools | Total Tokens | Latency | Precision | Recall | Trace Notes |
 |---|---|---:|---:|---:|---:|---:|---:|---|
 | **`openai/gpt-oss-120b`** | `e04d3bd25713...` | **4** | **3** | **10,083** | **11.6s** | **100%** | **100% (11/11)** | Clean batching, 0 retries |
 | **`qwen/qwen3.8-27b`** | `8d71cedc3943...` | 7 | 9 | 17,787 | 66.1s | 77.8% | 63.6% (7/11) | Hit loop-breaker at Step 6; hallucinated `utils.py:15` |
-| **`openai/gpt-oss-20b`** | `656567745f1c...` | 16 | 14 | 79,603 | 485.5s | **100%** | 54.5% (6/11) | Called `record_finding` 1-by-1; triggered **HTTP 413 self-healing recovery** at Step 11 |
-
-> **Key insight:** In multi-step agent loops, a smaller model isn't cheaper or faster — `gpt-oss-20b` burned **7.9× more tokens** and took **42× longer** than `gpt-oss-120b` because extra tool turns compound input tokens and trigger rate limits.
-
-Full failure log: [experiments/FAILURE_LOG.md](experiments/FAILURE_LOG.md)
+| **`openai/gpt-oss-20b`** | `656567745f1c...` | 16 | 14 | 79,603 | 485.5s | **100%** | 54.5% (6/11) | Called `record_finding` 1-by-1; live **HTTP 413 self-healing** at Step 11 |
 
 ---
 
-## System Architecture
+## Quickstart
+
+You can run Aphrodite on **Windows (Command Prompt or PowerShell)**, **macOS**, or **Linux**.
+
+### Prerequisites
+- **Python 3.11+** — [python.org/downloads](https://www.python.org/downloads/)
+- **Git** — required to clone the repo and use `--diff` mode
+- **A Sentry DSN** — free Developer plan at [sentry.io](https://sentry.io/) (includes Agent Tracing; find your DSN under **Project Settings → Client Keys**)
+- **An OpenAI-compatible LLM API key** — free key from [console.groq.com](https://console.groq.com/) (default), or OpenRouter / Together / local [Ollama](https://ollama.com/)
+
+### Step 1: Clone the Repository
+```bash
+git clone https://github.com/Ugochi56/Aphrodite.git
+cd Aphrodite
+```
+
+### Step 2: Create a Virtual Environment & Install
+
+Pick **either** standard Python `venv` + `pip` (works everywhere out of the box) **or** `uv` (faster, manages `.venv` automatically).
+
+#### Option A — Standard Python `venv` + `pip` (no extra tools needed)
+
+**Windows (Command Prompt / `cmd.exe`):**
+```cmd
+python -m venv .venv
+.venv\Scripts\activate.bat
+pip install -e ".[dev]"
+```
+
+**Windows (PowerShell):**
+```powershell
+python -m venv .venv
+.\.venv\Scripts\Activate.ps1
+pip install -e ".[dev]"
+```
+
+**macOS / Linux:**
+```bash
+python3 -m venv .venv
+source .venv/bin/activate
+pip install -e ".[dev]"
+```
+
+#### Option B — Using `uv` (optional, fastest)
+Install `uv` if you don't have it yet ([docs.astral.sh/uv](https://docs.astral.sh/uv/getting-started/installation/)), then run:
+```bash
+uv sync --extra dev
+```
+*(With Option A and an activated `.venv`, run `auditor ...` and `pytest -v` directly. With Option B, prefix commands with `uv run`, e.g. `uv run auditor ...`.)*
+
+### Step 3: Configure `.env`
+
+Copy the template file:
+
+| Shell | Command |
+|---|---|
+| **Windows (`cmd.exe`)** | `copy .env.example .env` |
+| **Windows (PowerShell)** | `Copy-Item .env.example .env` |
+| **macOS / Linux** | `cp .env.example .env` |
+
+Open `.env` in any editor and set your keys:
+```dotenv
+SENTRY_DSN=https://your-key@o0.ingest.sentry.io/0
+LLM_BASE_URL=https://api.groq.com/openai/v1
+LLM_API_KEY=your-groq-api-key
+LLM_MODEL=openai/gpt-oss-120b
+```
+
+### Step 4: Verify Your Setup (Zero LLM Cost)
+
+1. Run the offline unit test suite (10 tests, no API keys required):
+   ```bash
+   pytest -v
+   ```
+2. Send a zero-cost smoke trace to confirm Sentry is receiving spans:
+   ```bash
+   auditor smoke-trace target_app
+   ```
+   Copy the printed `trace_id` into **Sentry → Explore → Traces** to see `security_auditor.smoke_trace` → `invoke_agent Security Auditor Agent` → `execute_tool list_files`.
+
+---
+
+## Usage
+
+```bash
+# 1. Audit the seeded 5-file benchmark app (auto-scores against eval/ground_truth.json)
+auditor audit target_app --label baseline
+
+# 2. Benchmark another model without editing .env
+auditor audit target_app --model qwen/qwen3.8-27b --label qwen3.8-27b
+auditor audit target_app --model openai/gpt-oss-20b --label gpt-oss-20b
+
+# 3. Interactive multi-turn triage (groups all turns into one Sentry Conversation)
+auditor audit target_app --label triage --interactive
+
+# 4. Audit any local repository and export a PR-ready Markdown report
+auditor audit /path/to/your/repo --label my-repo --ground-truth "" --export-md report.md
+
+# 5. Fast PR / commit review: audit ONLY git-changed code files
+auditor audit /path/to/your/repo --diff --label pr-check --ground-truth ""
+
+# 6. Compare all logged runs side-by-side in the terminal
+auditor compare
+```
+*(If using `uv`, prefix any command above with `uv run`.)*
+
+---
+
+## Architecture
+
+### System Overview
 
 ```mermaid
 %% Generated by https://gitdiagram.com/ugochi56/aphrodite
@@ -75,7 +189,7 @@ end
 subgraph group_sandboxed_tools["Sandboxed Audit Tools"]
   node_repo_tools["Sandboxed Repo Tools<br/>[tools.py]"]
   node_dependency_audit["Dependency Audit<br/>[tools.py]"]
-  node_pip_audit["pip-audit subprocess"]
+  node_osv["OSV.dev Batch API"]
 end
 
 subgraph group_observability_eval["Tracing and Evaluation"]
@@ -109,7 +223,7 @@ node_agent -->|"traces invocation"| node_tracing
 node_agent -->|"reads model config"| node_settings
 node_repo_tools -->|"reads target files"| node_target_app
 node_repo_tools -->|"traces execution"| node_tracing
-node_dependency_audit -->|"invokes pip-audit"| node_pip_audit
+node_dependency_audit -->|"queries CVEs"| node_osv
 node_repo_tools -->|"delegates dependency audit"| node_dependency_audit
 node_tracing -->|"sends spans"| node_sentry_service
 node_tracing -->|"reads Sentry config"| node_settings
@@ -132,151 +246,60 @@ click node_target_app "https://github.com/ugochi56/aphrodite/blob/main/target_ap
 click node_target_auth "https://github.com/ugochi56/aphrodite/blob/main/target_app/auth.py"
 click node_target_db "https://github.com/ugochi56/aphrodite/blob/main/target_app/db.py"
 
-classDef toneNeutral fill:#f8fafc,stroke:#334155,stroke-width:1.5px,color:#0f172a
 classDef toneBlue fill:#dbeafe,stroke:#2563eb,stroke-width:1.5px,color:#172554
 classDef toneAmber fill:#fef3c7,stroke:#d97706,stroke-width:1.5px,color:#78350f
 classDef toneMint fill:#dcfce7,stroke:#16a34a,stroke-width:1.5px,color:#14532d
 classDef toneRose fill:#ffe4e6,stroke:#e11d48,stroke-width:1.5px,color:#881337
 classDef toneIndigo fill:#e0e7ff,stroke:#4f46e5,stroke-width:1.5px,color:#312e81
-classDef toneTeal fill:#ccfbf1,stroke:#0f766e,stroke-width:1.5px,color:#134e4a
 class node_cli,node_settings toneBlue
 class node_agent,node_llm_service toneAmber
-class node_repo_tools,node_dependency_audit,node_pip_audit toneMint
+class node_repo_tools,node_dependency_audit,node_osv toneMint
 class node_tracing,node_sentry_service,node_eval_scorer,node_run_logger,node_ground_truth,node_experiment_log toneRose
 class node_target_app,node_target_auth,node_target_db,node_operator toneIndigo
 ```
 
----
+### Sentry Span Hierarchy
 
-## Sentry Instrumentation Architecture
-
-Aphrodite uses **`sentry-sdk` v3** unified spans (`sentry_sdk.start_span` + `OpenAIIntegration()` + `sentry_sdk.ai.set_conversation_id()`):
+Every run emits a unified **Sentry SDK v3** span tree visible in **Explore → Traces** (Waterfall & Agent Activity) and **Explore → Agents**:
 
 ```text
 ai.pipeline — security_auditor.audit
 └── gen_ai.invoke_agent — invoke_agent Security Auditor Agent
-    ├── gen_ai.chat — chat openai/gpt-oss-120b           (auto-instrumented + tokens/cost)
-    │   └── http.client — POST .../chat/completions       (exposes 429 retries!)
+    ├── gen_ai.chat — chat openai/gpt-oss-120b           (auto-instrumented: tokens, cost, prompts)
+    │   └── http.client — POST .../chat/completions       (exposes hidden HTTP 429 retries)
     ├── gen_ai.execute_tool — execute_tool list_files
     ├── gen_ai.execute_tool — execute_tool read_files
     ├── gen_ai.execute_tool — execute_tool dependency_audit
-    │   └── http.client — POST https://api.osv.dev/v1/querybatch (live PyPI CVE check)
+    │   └── http.client — POST https://api.osv.dev/v1/querybatch
     └── gen_ai.chat — chat openai/gpt-oss-120b           (final JSON synthesis)
 ```
 
-Custom agent telemetry attached to `gen_ai.invoke_agent`:
-- `gen_ai.conversation.id` (groups multi-turn `--interactive` follow-ups in **Explore → Agents → Conversations**)
-- `auditor.mode` (`full` | `diff` | `followup`)
-- `auditor.steps`, `auditor.tool_calls`, `auditor.findings_count`
+Custom attributes attached to `gen_ai.invoke_agent`:
+- `gen_ai.conversation.id` — groups multi-turn `--interactive` follow-ups in **Conversations**
+- `auditor.mode` (`full` | `diff` | `followup`), `auditor.steps`, `auditor.tool_calls`, `auditor.findings_count`
 - `auditor.tool_validation_retries`, `auditor.payload_413_retries`, `auditor.compacted_tool_outputs`
 - `auditor.duplicate_read_hits`, `auditor.loop_breaker_triggered`
 
 ---
 
-## Quickstart
+## Project Layout
 
-### Prerequisites
-- **Python 3.11+** ([python.org](https://www.python.org/downloads/))
-- **Git** (optional — only needed for `--diff` mode)
-- **A free Sentry account** ([sentry.io](https://sentry.io/) — the free Developer plan includes Agent Tracing) to get your `SENTRY_DSN`
-- **An OpenAI-compatible LLM API key** — e.g., a free [Groq](https://console.groq.com/) API key (default), OpenRouter, Together, or local [Ollama](https://ollama.com/)
-
-### 1. Clone the Repository
-```bash
-git clone https://github.com/Ugochi56/Aphrodite.git
-cd Aphrodite
-```
-
-### 2. Install Dependencies
-
-**Option A — Using `uv` (recommended, automatically creates `.venv`):**
-If you don't have `uv` installed yet:
-```powershell
-# Windows (PowerShell)
-powershell -ExecutionPolicy ByPass -c "irm https://astral.sh/uv/install.ps1 | iex"
-```
-```bash
-# macOS / Linux
-curl -LsSf https://astral.sh/uv/install.sh | sh
-```
-Then install Aphrodite and its dependencies:
-```bash
-uv sync --extra dev
-```
-
-**Option B — Standard `venv` + `pip` (no `uv` required):**
-```powershell
-# Windows (PowerShell)
-python -m venv .venv
-.\.venv\Scripts\Activate.ps1
-pip install -e ".[dev]"
-```
-```bash
-# macOS / Linux
-python3 -m venv .venv
-source .venv/bin/activate
-pip install -e ".[dev]"
-```
-*(If using Option B with an activated `.venv`, run `auditor ...` and `pytest -v` directly without the `uv run` prefix.)*
-
-### 3. Configure `.env`
-```powershell
-# Windows (PowerShell)
-Copy-Item .env.example .env
-```
-```bash
-# macOS / Linux
-cp .env.example .env
-```
-Open `.env` and fill in:
-- `SENTRY_DSN` — from Sentry **Project Settings → Client Keys (DSN)**
-- `LLM_BASE_URL` — defaults to Groq (`https://api.groq.com/openai/v1`)
-- `LLM_API_KEY` — your Groq (or other OpenAI-compatible) API key
-- `LLM_MODEL` — defaults to `openai/gpt-oss-120b` (or any tool-calling model on your provider)
-
-### 4. Verify Sentry Tracing (Zero LLM Cost)
-```bash
-uv run auditor smoke-trace target_app
-```
-Open **Sentry → Explore → Traces** and search for the printed `trace_id` to confirm spans are arriving before spending any LLM tokens.
-
-### 5. Run a Traced Security Audit
-```bash
-# Benchmark against the seeded vulnerable app
-uv run auditor audit target_app --label baseline
-
-# Multi-model benchmarking (no .env edit needed)
-uv run auditor audit target_app --model qwen/qwen3.8-27b --label qwen3.8-27b
-uv run auditor audit target_app --model openai/gpt-oss-20b --label gpt-oss-20b
-
-# Interactive multi-turn triage (groups all turns in Sentry Conversations)
-uv run auditor audit target_app --label interactive-demo --interactive
-
-# Audit any local repository + export PR-ready Markdown report
-uv run auditor audit /path/to/your/repo --label my-repo --ground-truth "" --export-md report.md
-
-# Audit ONLY git-changed code files (fast PR / commit review mode)
-uv run auditor audit /path/to/your/repo --diff --label pr-check --ground-truth ""
-
-# Compare all logged experiment runs side-by-side
-uv run auditor compare
-```
-
-### 6. Run Tests (10 Unit Tests, No API Keys Needed)
-```bash
-uv run pytest -v
-```
+| Path | Purpose |
+|---|---|
+| `src/auditor/tracing.py` | Sentry SDK v3 init (`OpenAIIntegration`, `data_collection.gen_ai`), `gen_ai.invoke_agent`, `gen_ai.execute_tool`, `set_conversation_id` |
+| `src/auditor/tools.py` | Sandboxed `list_files`, token-budgeted `read_files`, `read_file` (full-file duplicate-read guard), `search_code`, `dependency_audit` (`uv.lock` + live OSV.dev batch API), `record_finding`, `--diff` helper, secret/data-file guards |
+| `src/auditor/agent.py` | Tool-calling loop with HTTP 400 tool-hallucination recovery, self-healing HTTP 413 compaction retry, `18,000`-char compaction threshold, loop-breaker forced synthesis, and live progress |
+| `src/auditor/cli.py` | CLI commands (`audit`, `smoke-trace`, `score`, `compare`) with `--model`, `--diff`, `--export-md`, `--interactive` |
+| `src/auditor/eval.py` | Precision/recall scorer against `eval/ground_truth.json` and `experiments/runs.jsonl` logger |
+| `target_app/` | Deliberately vulnerable 5-file Flask benchmark app (**do not deploy**) |
+| `eval/ground_truth.json` | 11-vulnerability ground-truth manifest for reproducible scoring |
+| `experiments/FAILURE_LOG.md` | Full log of all 10 traced failures, root causes, fixes, and before/after metrics |
+| `tests/test_auditor.py` | 10 unit tests covering sandboxing, secret/data guards, char-budget pagination, HTTP 400/413 recovery, loop-breaker synthesis, `--diff`, Markdown export, `uv.lock` resolution, scorer, and Sentry v3 spans |
 
 ---
 
-## Repository Structure
+## Safety & Privacy
 
-- `src/auditor/tracing.py` — Sentry SDK v3 init (`OpenAIIntegration`, `data_collection.gen_ai`), `gen_ai.invoke_agent`, `gen_ai.execute_tool`, and `set_conversation_id`.
-- `src/auditor/tools.py` — Sandboxed `list_files`, token-budgeted `read_files`, `read_file` (with full-file duplicate-read guard), `search_code`, `dependency_audit` (`uv.lock` resolution + live OSV.dev batch API + offline fallback), `record_finding`, `get_git_changed_files()` for `--diff`, plus secret/data-file guards.
-- `src/auditor/agent.py` — Tool-calling audit loop with `BadRequestError` tool-hallucination recovery, self-healing HTTP 413 compaction retry, `18,000`-char compaction threshold, loop-breaker forced synthesis (with flattened-history fallback), and live progress output.
-- `src/auditor/cli.py` — CLI commands (`audit`, `smoke-trace`, `score`, `compare`) with `--model`, `--diff`, `--export-md`, and `--interactive`.
-- `src/auditor/eval.py` — Precision/recall scorer against `eval/ground_truth.json` and JSONL run logger.
-- `target_app/` — Deliberately vulnerable Flask demo app (do not deploy).
-- `eval/ground_truth.json` — Ground-truth manifest for reproducible scoring.
-- `experiments/FAILURE_LOG.md` — Complete log of all 10 real Sentry traces, root causes, fixes, and before/after metrics.
-- `tests/test_auditor.py` — 10 unit tests verifying tools, secret/data guards, char-budget pagination, HTTP 400/413 recovery, loop-breaker synthesis, `--diff`, Markdown export, `uv.lock` resolution, scorer, and Sentry v3 span emission.
+- Aphrodite is **read-only**—it never modifies target repositories or executes target code.
+- Sensitive files (`.env`, `.env.*`, `*.pem`, `*.key`, `id_rsa*`, `*secret*.json`, `*credentials*.json`) and noisy directories/data (`node_modules/`, `.venv/`, `.git/`, lockfiles, `.csv`, `.log`) are blocked automatically so secrets never leave your machine or reach Sentry.
+- `target_app/` is intentionally insecure for benchmarking—never deploy it.
