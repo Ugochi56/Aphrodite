@@ -50,7 +50,14 @@ Every failure, trace ID, root cause, and fix is logged in [`experiments/FAILURE_
 | **Fix 3 (`record_finding` + range cache)** | `508637720987...` | 15 | 38,479 *(−33.0%)* | 191.7s *(−44.5%)* | Bypassed cache via `end_line=200→400`, **0 findings** |
 | **Fix 4 (Full-file guard + loop-breaker)** | `92294cf4938c...` | **11** | **29,449 (−48.8%)** | **77.3s (−77.6%, 4.5× faster)** | Loop-breaker fired on duplicate read #2 → **5 findings** |
 
-### 3. Open-Weight Model Showdown (`target_app/`, 11 seeded bugs)
+### 3. Larger Real-Repo Audit (`Hermes`, 60 files)
+
+| Stage | Sentry Trace | Dependency Source | Result |
+|---|---|---|---|
+| **Before (`hermes`)** | `279c516d7f75...` | `requirements.txt` regex fallback | 11 false `UNPINNED-DEP` warnings (ignored `uv.lock`); loop-breaker stopped duplicate `config/default.yaml` reads at Step 10 |
+| **After (`hermes-osv`)** | `b95c025451cd...` | **`uv.lock` + live OSV.dev API** | **0 false findings**; all 11 locked packages checked live against PyPI CVEs (`0` vulns), `.csv` market data skipped cleanly, Markdown report exported |
+
+### 4. Open-Weight Model Showdown (`target_app/`, 11 seeded bugs)
 
 | Model (Groq) | Sentry Trace | Steps | Tools | Total Tokens | Latency | Precision | Recall | Trace Notes |
 |---|---|---:|---:|---:|---:|---:|---:|---|
