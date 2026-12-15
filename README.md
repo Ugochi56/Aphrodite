@@ -175,23 +175,72 @@ Custom agent telemetry attached to `gen_ai.invoke_agent`:
 
 ## Quickstart
 
-### 1. Install
+### Prerequisites
+- **Python 3.11+** ([python.org](https://www.python.org/downloads/))
+- **Git** (optional — only needed for `--diff` mode)
+- **A free Sentry account** ([sentry.io](https://sentry.io/) — the free Developer plan includes Agent Tracing) to get your `SENTRY_DSN`
+- **An OpenAI-compatible LLM API key** — e.g., a free [Groq](https://console.groq.com/) API key (default), OpenRouter, Together, or local [Ollama](https://ollama.com/)
+
+### 1. Clone the Repository
+```bash
+git clone https://github.com/Ugochi56/Aphrodite.git
+cd Aphrodite
+```
+
+### 2. Install Dependencies
+
+**Option A — Using `uv` (recommended, automatically creates `.venv`):**
+If you don't have `uv` installed yet:
+```powershell
+# Windows (PowerShell)
+powershell -ExecutionPolicy ByPass -c "irm https://astral.sh/uv/install.ps1 | iex"
+```
+```bash
+# macOS / Linux
+curl -LsSf https://astral.sh/uv/install.sh | sh
+```
+Then install Aphrodite and its dependencies:
 ```bash
 uv sync --extra dev
 ```
 
-### 2. Configure `.env`
+**Option B — Standard `venv` + `pip` (no `uv` required):**
+```powershell
+# Windows (PowerShell)
+python -m venv .venv
+.\.venv\Scripts\Activate.ps1
+pip install -e ".[dev]"
+```
 ```bash
+# macOS / Linux
+python3 -m venv .venv
+source .venv/bin/activate
+pip install -e ".[dev]"
+```
+*(If using Option B with an activated `.venv`, run `auditor ...` and `pytest -v` directly without the `uv run` prefix.)*
+
+### 3. Configure `.env`
+```powershell
+# Windows (PowerShell)
+Copy-Item .env.example .env
+```
+```bash
+# macOS / Linux
 cp .env.example .env
 ```
-Fill in `SENTRY_DSN` (free Sentry Developer plan works out of the box), `LLM_BASE_URL`, `LLM_API_KEY`, and `LLM_MODEL`.
+Open `.env` and fill in:
+- `SENTRY_DSN` — from Sentry **Project Settings → Client Keys (DSN)**
+- `LLM_BASE_URL` — defaults to Groq (`https://api.groq.com/openai/v1`)
+- `LLM_API_KEY` — your Groq (or other OpenAI-compatible) API key
+- `LLM_MODEL` — defaults to `openai/gpt-oss-120b` (or any tool-calling model on your provider)
 
-### 3. Verify Sentry Tracing (Zero LLM Cost)
+### 4. Verify Sentry Tracing (Zero LLM Cost)
 ```bash
 uv run auditor smoke-trace target_app
 ```
+Open **Sentry → Explore → Traces** and search for the printed `trace_id` to confirm spans are arriving before spending any LLM tokens.
 
-### 4. Run a Traced Security Audit
+### 5. Run a Traced Security Audit
 ```bash
 # Benchmark against the seeded vulnerable app
 uv run auditor audit target_app --label baseline
@@ -213,7 +262,7 @@ uv run auditor audit /path/to/your/repo --diff --label pr-check --ground-truth "
 uv run auditor compare
 ```
 
-### 5. Run Tests (10 Unit Tests)
+### 6. Run Tests (10 Unit Tests, No API Keys Needed)
 ```bash
 uv run pytest -v
 ```
